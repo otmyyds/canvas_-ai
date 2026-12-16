@@ -79,6 +79,13 @@ export type BoardShape = {
   collapsed?: boolean;
 };
 
+/** 新建节点的增量结果：created 是新建节点，changedShapes/changedEdges 是需要合并的差量 */
+export type ShapeMutationDelta = {
+  created: BoardShape;
+  changedShapes: BoardShape[];
+  changedEdges: BoardEdge[];
+};
+
 /** 分享画布的只读数据（标题 + 图形节点 + 连线 + 快照 + 布局风格） */
 export type SharedBoard = {
   boardId: string;

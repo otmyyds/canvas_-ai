@@ -38,6 +38,7 @@ import type {
   BoardEdge,
   BoardLayoutStyle,
   BoardShape,
+  ShapeMutationDelta,
   SourceFile
 } from "@/lib/types";
 import { api } from "@/lib/api";
@@ -51,6 +52,7 @@ import {
   geoVisualFingerprint,
   hiddenShapeIds,
   shapeStateFingerprint,
+  syncGraphDelta,
   syncGraphVisuals
 } from "@/lib/whiteboard/shape-render";
 import {
@@ -65,6 +67,7 @@ import {
   setReorderCommit,
   setStructureContext
 } from "@/lib/whiteboard/logic-reorder";
+import { mergeEdgesById, mergeShapesById } from "@/lib/whiteboard/graph-delta";
 import { adoptFreeStructures } from "@/lib/whiteboard/structure-adoption";
 
 /** 匹配 AI 元素的真实 id（标准 uuid），用于区分 AI 生成的图形节点与手动绘制的元素 */
@@ -88,6 +91,8 @@ type WhiteboardEditorProps = {
   /** 画布重载信号：任务失败/中断时递增，强制白板重新载入后端回退后的快照 */
   reloadSignal?: number;
   onRefresh: () => Promise<void>;
+  /** 合并用户新建节点返回的增量，避免重新拉取整张画布 */
+  onShapeDelta: (delta: ShapeMutationDelta) => void;
   onAssist: (prompt: string) => Promise<AssistResult>;
   onAbortTask: (taskId: string) => Promise<void>;
   onUploadFile: (file: File) => Promise<void>;
@@ -173,6 +178,7 @@ export function WhiteboardEditor({
   clearSignal = 0,
   reloadSignal = 0,
   onRefresh,
+  onShapeDelta,
   onAssist,
   onAbortTask,
   onUploadFile,
@@ -224,6 +230,10 @@ export function WhiteboardEditor({
   const saveTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(false);
   const hydratedBoardRef = useRef<string | null>(null);
+  // 新建节点的增量已经手动同步，跳过一次由 shapes/edges 变化触发的全量对账 effect
+  const skipNextAutoSyncRef = useRef(false);
+  // 用户连续点击新建时串行发请求，避免多个刷新响应乱序覆盖画布
+  const createQueueRef = useRef<Promise<void>>(Promise.resolve());
   // 首次进入画布时把视图对准内容，避免布局坐标从 (120,120) 开始时整张图缩在左上角
   const fittedBoardRef = useRef<string | null>(null);
   const edgesRef = useRef(edges);
@@ -250,9 +260,12 @@ export function WhiteboardEditor({
   // 已完成的强制重载信号值，避免同一信号重复载入（严格模式下首次被取消时可重试）
   const completedReloadRef = useRef(0);
   // 水合完成后建立回写基线：记录当前所有 AI 图形节点的状态指纹，避免首次编辑被当成基线而丢失
-  const seedSyncedShapes = useCallback((editor: TldrawEditor) => {
-    for (const shape of editor.getCurrentPageShapes()) {
-      if (shape.type !== "geo" && shape.type !== "mindmap-node") {
+  const seedSyncedShapes = useCallback((editor: TldrawEditor, ids?: string[]) => {
+    const targets = ids
+      ? ids.map((id) => editor.getShape(createShapeId(id))).filter((shape) => shape != null)
+      : editor.getCurrentPageShapes();
+    for (const shape of targets) {
+      if (!shape || (shape.type !== "geo" && shape.type !== "mindmap-node")) {
         continue;
       }
       const rawId = String(shape.id).replace(/^shape:/, "");
@@ -687,6 +700,11 @@ export function WhiteboardEditor({
     if (!editorReady || hydratedBoardRef.current !== boardId || !mountedRef.current) {
       return;
     }
+    // 用户新建节点走 syncGraphDelta，跳过这次全量对账
+    if (skipNextAutoSyncRef.current) {
+      skipNextAutoSyncRef.current = false;
+      return;
+    }
 
     const editor = editorRef.current;
     if (!editor) {
@@ -1056,6 +1074,41 @@ export function WhiteboardEditor({
     []
   );
 
+  /** 把新建节点的增量合并进本地状态，并只同步变化的节点/连线 */
+  const applyShapeMutation = useCallback(async (delta: ShapeMutationDelta) => {
+    const editor = editorRef.current;
+    const nextShapes = mergeShapesById(shapesRef.current, delta.changedShapes);
+    const nextEdges = mergeEdgesById(edgesRef.current, delta.changedEdges);
+    shapesRef.current = nextShapes;
+    edgesRef.current = nextEdges;
+    // 父组件状态更新会触发全量对账 effect，这次已经手动增量同步，跳过它
+    skipNextAutoSyncRef.current = true;
+    onShapeDelta(delta);
+    if (!editor) {
+      return;
+    }
+    const changed = await syncGraphDelta(
+      editor,
+      delta.changedShapes,
+      delta.changedEdges,
+      nextShapes,
+      nextEdges,
+      layoutStyle,
+      { baseline: syncedShapeRef.current }
+    );
+    if (changed > 0) {
+      seedSyncedShapes(editor, delta.changedShapes.map((shape) => shape.id));
+      queueSave();
+    }
+  }, [layoutStyle, onShapeDelta, queueSave, seedSyncedShapes]);
+
+  /** 串行执行新建请求：连续点击时按点击顺序创建，后一个不会覆盖前一个 */
+  const enqueueCreate = useCallback((run: () => Promise<void>) => {
+    const next = createQueueRef.current.catch(() => undefined).then(run);
+    createQueueRef.current = next.catch(() => undefined);
+    return next;
+  }, []);
+
   /** 新建节点：无选中时创建根节点，选中 1 个节点时在其下新建子节点 */
   const addChildNode = useCallback(async () => {
     const editor = editorRef.current;
@@ -1066,13 +1119,15 @@ export function WhiteboardEditor({
 
     // 未选中任何元素：在画布上新建独立根节点
     if (selected.length === 0) {
-      try {
-        const created = await api.createShape(boardId, { parentId: null, title: "中心主题" });
-        await onRefresh();
-        setMessage(`已新建根节点：${created.title}`);
-      } catch (err) {
-        setMessage(err instanceof Error ? err.message : "新建根节点失败");
-      }
+      await enqueueCreate(async () => {
+        try {
+          const delta = await api.createShape(boardId, { parentId: null, title: "中心主题" });
+          await applyShapeMutation(delta);
+          setMessage(`已新建根节点：${delta.created.title}`);
+        } catch (err) {
+          setMessage(err instanceof Error ? err.message : "新建根节点失败");
+        }
+      });
       return;
     }
 
@@ -1091,14 +1146,22 @@ export function WhiteboardEditor({
       return;
     }
     const parentTitle = editor.getShapeUtil(shape).getText(shape) || "选中节点";
-    try {
-      const created = await api.createShape(boardId, { parentId, title: "新节点" });
-      await onRefresh();
-      setMessage(`已在「${parentTitle}」下新建节点：${created.title}`);
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "新建节点失败");
-    }
-  }, [boardId, onRefresh]);
+    // 父节点原本折叠时，新建会把它展开；被隐藏的后代需要完整刷新才能重新出现
+    const parentWasCollapsed = shapes.some((node) => node.id === parentId && node.collapsed);
+    await enqueueCreate(async () => {
+      try {
+        const delta = await api.createShape(boardId, { parentId, title: "新节点" });
+        if (parentWasCollapsed) {
+          await onRefresh();
+        } else {
+          await applyShapeMutation(delta);
+        }
+        setMessage(`已在「${parentTitle}」下新建节点：${delta.created.title}`);
+      } catch (err) {
+        setMessage(err instanceof Error ? err.message : "新建节点失败");
+      }
+    });
+  }, [applyShapeMutation, boardId, enqueueCreate, onRefresh, shapes]);
 
   /** 新建兄弟节点：找到选中节点的父节点，再在父节点下创建一个同层节点 */
   const addSiblingNode = useCallback(async () => {
@@ -1127,14 +1190,16 @@ export function WhiteboardEditor({
       setMessage("根节点没有兄弟节点，可在其下新建子节点");
       return;
     }
-    try {
-      await api.createShape(boardId, { parentId: parentEdge.fromShapeId, title: "新节点" });
-      await onRefresh();
-      setMessage("已新建兄弟节点");
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "新建兄弟节点失败");
-    }
-  }, [boardId, edges, onRefresh]);
+    await enqueueCreate(async () => {
+      try {
+        const delta = await api.createShape(boardId, { parentId: parentEdge.fromShapeId, title: "新节点" });
+        await applyShapeMutation(delta);
+        setMessage("已新建兄弟节点");
+      } catch (err) {
+        setMessage(err instanceof Error ? err.message : "新建兄弟节点失败");
+      }
+    });
+  }, [applyShapeMutation, boardId, edges, enqueueCreate]);
 
   const addLine = useCallback(() => {
     setTool("line", "已切换到线条工具");

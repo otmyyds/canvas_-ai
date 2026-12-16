@@ -37,7 +37,7 @@ public class ShapeEditService {
 
     /** 新建节点：parentId 为空时创建独立根节点，否则在父节点下新建子节点并重排所属分量 */
     @Transactional
-    public Shape createNode(UUID boardId, CurrentUser user, UUID parentId, String title) {
+    public BoardActionApplier.CreateNodeResult createNode(UUID boardId, CurrentUser user, UUID parentId, String title) {
         boardService.getOwned(boardId, user);
         editingGuard.assertEditable(boardId);
         return actionApplier.createNode(boardId, parentId, title);

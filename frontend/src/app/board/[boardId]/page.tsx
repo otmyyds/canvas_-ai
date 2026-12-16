@@ -71,7 +71,8 @@ export default function BoardPage({ params }: BoardPageProps) {
 
 function BoardEditor({ boardId }: { boardId: string }) {
   const router = useRouter();
-  const { board, edges, shapes, tasks, files, assets, setBoard, setEdges, setShapes, setTasks, setFiles, setAssets, upsertTask } = useBoardStore();
+  const { board, edges, shapes, tasks, files, assets, setBoard, setEdges, setShapes, setTasks, setFiles, setAssets,
+    upsertTask, applyShapeDelta } = useBoardStore();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const [features, setFeatures] = useState<MetaFeatures>(DEFAULT_FEATURES);
@@ -85,6 +86,8 @@ function BoardEditor({ boardId }: { boardId: string }) {
   const [canvasClear, setCanvasClear] = useState(0);
   // 画布重载信号：任务失败/中断时后端已回退，递增后白板重新载入恢复出的快照
   const [canvasReload, setCanvasReload] = useState(0);
+  // 全量刷新请求序号：旧响应晚到时直接丢弃，避免覆盖新画布状态
+  const loadSeqRef = useRef(0);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   // 当前选中的图形节点真实 id（用于「编辑选中元素」任务）
@@ -136,9 +139,13 @@ function BoardEditor({ boardId }: { boardId: string }) {
   }
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setError(undefined);
     // 先拿运行时能力：lite 下不请求已关闭的任务/资料接口
     const meta = await api.getMeta().catch(() => DEFAULT_FEATURES);
+    if (seq !== loadSeqRef.current) {
+      return false;
+    }
     setFeatures(meta);
     const [boardResult, edgeResult, shapeResult, taskResult, fileResult, assetResult] = await Promise.all([
       api.getBoard(boardId),
@@ -148,12 +155,17 @@ function BoardEditor({ boardId }: { boardId: string }) {
       meta.sourceUploadEnabled ? api.listFiles(boardId) : Promise.resolve([]),
       meta.imageUploadEnabled ? api.listAssets(boardId) : Promise.resolve([])
     ]);
+    // 晚到的旧响应不能覆盖新状态，否则会把刚创建的节点当成残留清理掉
+    if (seq !== loadSeqRef.current) {
+      return false;
+    }
     setBoard(boardResult);
     setEdges(edgeResult);
     setShapes(shapeResult);
     setTasks(taskResult);
     setFiles(fileResult);
     setAssets(assetResult);
+    return true;
   }, [boardId, setBoard, setEdges, setShapes, setFiles, setTasks, setAssets]);
 
   useEffect(() => {
@@ -165,11 +177,13 @@ function BoardEditor({ boardId }: { boardId: string }) {
 
   /**
    * 手动刷新：重新拉取后端数据后递增 canvasRevision。
-   * 删除节点（后端会连带删子树并重排）与手动新建节点都靠这次完整同步把坐标/元素写回画布。
+   * 删除节点、切换布局等操作仍靠这次完整同步；手动新建节点走 applyShapeDelta 增量路径。
    */
   const refreshBoard = useCallback(async () => {
-    await loadAll();
-    setCanvasRevision((value) => value + 1);
+    const applied = await loadAll();
+    if (applied) {
+      setCanvasRevision((value) => value + 1);
+    }
   }, [loadAll]);
 
   const onTaskEvent = useCallback(
@@ -212,7 +226,7 @@ function BoardEditor({ boardId }: { boardId: string }) {
         setCanvasReload((value) => value + 1);
       }
     },
-    [boardId, setEdges, setTasks, setAssets]
+    [boardId, setEdges, setShapes, setTasks, setAssets]
   );
 
   const connection = useTaskStream(boardId, onTaskEvent, features.aiEnabled);
@@ -338,6 +352,7 @@ function BoardEditor({ boardId }: { boardId: string }) {
           clearSignal={canvasClear}
           reloadSignal={canvasReload}
           onRefresh={refreshBoard}
+          onShapeDelta={applyShapeDelta}
           onAssist={assist}
           onAbortTask={abortTask}
           onUploadFile={uploadFile}

@@ -8,6 +8,7 @@ import type {
   BoardPage,
   BoardShape,
   MetaFeatures,
+  ShapeMutationDelta,
   SharedBoard,
   SourceFile
 } from "@/lib/types";
@@ -286,7 +287,10 @@ export const api = {
   deleteShape: (shapeId: string) => request<void>(`/api/shapes/${shapeId}`, { method: "DELETE" }),
   /** 新建节点：parentId 为 null 时创建独立根节点，否则在父节点下新建子节点并重排所属分量 */
   createShape: (boardId: string, body: { parentId: string | null; title?: string }) =>
-    request<BoardShape>(`/api/boards/${boardId}/shapes`, { method: "POST", body: JSON.stringify(body) }),
+    request<ShapeMutationDelta>(`/api/boards/${boardId}/shapes`, {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
   /** 回写用户手动编辑（拖动位置/改标题/改尺寸），统一 tldraw 快照与 shapes 表 */
   updateShape: (
     shapeId: string,

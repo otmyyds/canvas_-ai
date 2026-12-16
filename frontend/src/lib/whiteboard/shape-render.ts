@@ -98,6 +98,9 @@ export type SyncGraphOptions = {
   baseline?: Map<string, string>;
   /** 是否用后端值覆盖已存在且类型正确的节点；增量新增场景只补齐缺失元素，避免覆盖用户尚未回写的编辑 */
   updateExisting?: boolean;
+  /** 增量同步使用的完整拓扑，用于计算折叠隐藏和 fork 类型；不传时使用传入的 shapes/edges */
+  contextShapes?: BoardShape[];
+  contextEdges?: BoardEdge[];
 };
 
 type NodeType = "geo" | "mindmap-node";
@@ -261,6 +264,26 @@ export function syncGraphVisuals(
   return next;
 }
 
+/**
+ * 增量同步：只处理 changedShapes/changedEdges，但用完整 context 计算隐藏关系和 fork 类型。
+ * 调用方必须先把手动新增/更新的节点合并进 context，否则类型判断会缺上下文。
+ */
+export function syncGraphDelta(
+  editor: TldrawEditor,
+  changedShapes: BoardShape[],
+  changedEdges: BoardEdge[],
+  contextShapes: BoardShape[],
+  contextEdges: BoardEdge[],
+  layoutStyle: BoardLayoutStyle,
+  options: SyncGraphOptions = {}
+): Promise<number> {
+  return syncGraphVisuals(editor, changedShapes, changedEdges, layoutStyle, {
+    ...options,
+    contextShapes,
+    contextEdges
+  });
+}
+
 async function runSyncGraphVisuals(
   editor: TldrawEditor,
   shapes: BoardShape[],
@@ -269,16 +292,45 @@ async function runSyncGraphVisuals(
   options: SyncGraphOptions
 ): Promise<number> {
   const { baseline, updateExisting = true } = options;
+  // 增量同步时上下文来自本地完整状态；全量同步时上下文就是本次传入的数组
+  const contextShapes = options.contextShapes ?? shapes;
+  const contextEdges = options.contextEdges ?? edges;
   // 折叠节点的后代不渲染：先按结构算出隐藏集合，再过滤节点与连线
-  const hidden = hiddenShapeIds(shapes, edges);
+  const hidden = hiddenShapeIds(contextShapes, contextEdges);
   if (hidden.size > 0) {
     shapes = shapes.filter((node) => !hidden.has(node.id));
     edges = edges.filter((edge) => !hidden.has(edge.fromShapeId) && !hidden.has(edge.toShapeId));
   }
-  const forkIds = collectForkNodeIds(shapes, edges, layoutStyle);
+  const visibleContextShapes = hidden.size > 0
+    ? contextShapes.filter((node) => !hidden.has(node.id))
+    : contextShapes;
+  const visibleContextEdges = hidden.size > 0
+    ? contextEdges.filter((edge) => !hidden.has(edge.fromShapeId) && !hidden.has(edge.toShapeId))
+    : contextEdges;
+  const forkIds = collectForkNodeIds(visibleContextShapes, visibleContextEdges, layoutStyle);
   const editingShapeId = editor.getEditingShapeId();
+  // 增量同步也要为上下文中的全部节点建好 id 映射，否则关联连线的另一端不在 changedShapes 时会丢端点
   const shapeIdByNode = new Map<string, ShapeId>();
-  const nodeIds = new Set(shapes.map((node) => node.id));
+  for (const node of visibleContextShapes) {
+    shapeIdByNode.set(node.id, createShapeId(node.id));
+  }
+  const nodeIds = new Set(visibleContextShapes.map((node) => node.id));
+  // 增量同步要连带更新与脏节点相连的连线几何；全量同步时 edges 本身就是完整列表
+  const dirtyShapeIds = new Set(shapes.map((node) => node.id));
+  const edgeById = new Map<string, BoardEdge>();
+  for (const edge of edges) {
+    edgeById.set(edge.id, edge);
+  }
+  if (options.contextEdges) {
+    for (const edge of contextEdges) {
+      if (dirtyShapeIds.has(edge.fromShapeId) || dirtyShapeIds.has(edge.toShapeId)) {
+        edgeById.set(edge.id, edge);
+      }
+    }
+  }
+  const processEdges = [...edgeById.values()].filter(
+    (edge) => !hidden.has(edge.fromShapeId) && !hidden.has(edge.toShapeId)
+  );
   let changed = 0;
 
   // 阶段一：删除类型不符的元素并登记待建项；缺失的元素直接登记
@@ -319,7 +371,7 @@ async function runSyncGraphVisuals(
     }
   }
 
-  for (const edge of edges) {
+  for (const edge of processEdges) {
     // 两端不在后端节点列表里的连线直接忽略
     if (!nodeIds.has(edge.fromShapeId) || !nodeIds.has(edge.toShapeId)) {
       continue;

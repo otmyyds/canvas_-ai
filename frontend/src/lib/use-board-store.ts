@@ -1,7 +1,8 @@
 "use client";
 
 import { create } from "zustand";
-import type { AiTask, Board, BoardAsset, BoardEdge, BoardShape, SourceFile } from "@/lib/types";
+import type { AiTask, Board, BoardAsset, BoardEdge, BoardShape, ShapeMutationDelta, SourceFile } from "@/lib/types";
+import { mergeEdgesById, mergeShapesById } from "@/lib/whiteboard/graph-delta";
 
 type BoardState = {
   board?: Board;
@@ -17,6 +18,8 @@ type BoardState = {
   setFiles: (files: SourceFile[]) => void;
   setAssets: (assets: BoardAsset[]) => void;
   upsertTask: (task: AiTask) => void;
+  /** 合并新建节点的增量，一次 set 同时更新 nodes/edges，避免触发两轮全量对账 */
+  applyShapeDelta: (delta: ShapeMutationDelta) => void;
 };
 
 export const useBoardStore = create<BoardState>((set) => ({
@@ -31,6 +34,11 @@ export const useBoardStore = create<BoardState>((set) => ({
   setTasks: (tasks) => set({ tasks }),
   setFiles: (files) => set({ files }),
   setAssets: (assets) => set({ assets }),
+  applyShapeDelta: (delta) =>
+    set((state) => ({
+      shapes: mergeShapesById(state.shapes, delta.changedShapes),
+      edges: mergeEdgesById(state.edges, delta.changedEdges)
+    })),
   upsertTask: (task) =>
     set((state) => ({
       tasks: [task, ...state.tasks.filter((item) => item.id !== task.id)]

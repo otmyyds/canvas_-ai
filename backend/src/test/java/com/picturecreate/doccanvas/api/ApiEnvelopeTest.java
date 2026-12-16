@@ -77,6 +77,7 @@ import com.picturecreate.doccanvas.service.QuotaService.UsageSnapshot;
 import com.picturecreate.doccanvas.service.ShapeEditService;
 import com.picturecreate.doccanvas.service.ShareService;
 import com.picturecreate.doccanvas.service.UserProfileService;
+import com.picturecreate.doccanvas.service.ai.BoardActionApplier;
 import com.picturecreate.doccanvas.service.ai.BoardActionApplier.AdoptedNode;
 import com.picturecreate.doccanvas.service.ai.BoardActionApplier.AdoptionResult;
 import com.picturecreate.doccanvas.service.ai.ScopeGuard;
@@ -200,7 +201,8 @@ class ApiEnvelopeTest {
     @DisplayName("图形节点接口：创建、列表、更新、删除")
     void shapeEndpoints() throws Exception {
         Shape shape = new Shape(boardId, "节点", "ellipse", 0, 0, 0, 120, 48);
-        given(shapeEditService.createNode(any(), any(), any(), any())).willReturn(shape);
+        given(shapeEditService.createNode(any(), any(), any(), any()))
+                .willReturn(new BoardActionApplier.CreateNodeResult(shape, List.of(shape), List.of()));
         given(shapeEditService.updateFields(any(), any(), any(), any(), anyDouble(), anyDouble(), anyDouble(),
                 anyDouble(), any())).willReturn(shape);
         given(shapeRepository.findByBoardIdOrderByCreatedAtAsc(any())).willReturn(List.of(shape));
@@ -214,7 +216,9 @@ class ApiEnvelopeTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"parentId\":null,\"title\":\"节点\"}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.title").value("节点"));
+                .andExpect(jsonPath("$.data.created.title").value("节点"))
+                .andExpect(jsonPath("$.data.changedShapes", hasSize(1)))
+                .andExpect(jsonPath("$.data.changedEdges", hasSize(0)));
 
         mvc.perform(get("/api/boards/{boardId}/shapes", boardId))
                 .andExpect(jsonPath("$.data", hasSize(1)))

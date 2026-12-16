@@ -75,6 +75,10 @@ public class BoardActionApplier {
     public record ChildOrder(UUID edgeId, String side) {
     }
 
+    /** 手动新建节点的落库结果：新建节点 + 需要前端增量更新的节点/连线 */
+    public record CreateNodeResult(Shape created, List<Shape> changedShapes, List<BoardEdge> changedEdges) {
+    }
+
     /** 纳管画布上手绘的自由图形：本地 tldraw id + 节点内容
      * @param localId 本地 tldraw id 本地id表示
      * @param visual 节点内容 包括位置、尺寸、样式等
@@ -111,6 +115,7 @@ public class BoardActionApplier {
         // 本批新连线追加到各父节点末尾，保持 AI 给出的兄弟顺序
         Map<UUID, Integer> nextSortOrders = nextSortOrders(boardId);
         List<ApplyReport.CreatedShape> createdNodes = new ArrayList<>();
+        List<BoardEdge> createdEdgeList = new ArrayList<>();
         Set<UUID> createdIds = new HashSet<>();
         Set<UUID> updatedIds = new HashSet<>();
         int createdShapes = 0;
@@ -138,9 +143,11 @@ public class BoardActionApplier {
             switch (action) {
                 case BoardAction.Connect connect -> {
                     // 判断新建的图形id是否在画布中
-                    if (connect(boardId, connect, shapeIdMap, nextSortOrders)) {
+                    BoardEdge createdEdge = connect(boardId, connect, shapeIdMap, nextSortOrders);
+                    if (createdEdge != null) {
                         // 如果存在就需要建立一条连线
                         createdEdges++;
+                        createdEdgeList.add(createdEdge);
                     } else {
                         // 不存在则跳过
                         skipped++;
@@ -169,11 +176,12 @@ public class BoardActionApplier {
                 }
             }
         }
+        List<Shape> relocatedShapes = List.of();
         if (!createdIds.isEmpty() || !updatedIds.isEmpty()) {
-            relayoutTouched(board, createdIds, updatedIds);
+            relocatedShapes = relayoutTouched(board, createdIds, updatedIds);
         }
         return new ApplyReport(createdShapes, createdEdges, updatedShapes, deletedShapes, skipped,
-                List.copyOf(createdNodes));
+                List.copyOf(createdNodes), relocatedShapes, List.copyOf(createdEdgeList));
     }
 
     /**
@@ -217,7 +225,7 @@ public class BoardActionApplier {
      * 建完后重排整个分量，新节点由布局算法放置；调用方负责开启事务。
      */
     @Transactional
-    public Shape createNode(UUID boardId, UUID parentId, String title) {
+    public CreateNodeResult createNode(UUID boardId, UUID parentId, String title) {
         boardRepository.findByIdForUpdate(boardId)
                 .orElseThrow(() -> new IllegalStateException("画布不存在：" + boardId));
 
@@ -228,9 +236,10 @@ public class BoardActionApplier {
             ApplyReport report = apply(boardId, List.of(
                     new BoardAction.CreateShape(tempId, nodeTitle, "ellipse", 0, MARGIN, MARGIN, 0, 0)));
             UUID createdId = report.createdNodes().get(0).id();
-            log.info("手动新建根节点：boardId={} shapeId={}", boardId, createdId);
-            return shapeRepository.findById(createdId)
+            Shape created = shapeRepository.findById(createdId)
                     .orElseThrow(() -> new IllegalStateException("新建根节点失败：" + createdId));
+            log.info("手动新建根节点：boardId={} shapeId={}", boardId, createdId);
+            return new CreateNodeResult(created, changedShapes(report, created), report.createdEdgeList());
         }
 
         // 只按 id 取父节点，不再 loadGraph：必须同时校验父节点属于当前画布，
@@ -257,9 +266,26 @@ public class BoardActionApplier {
                         parent.getX(), parent.getY(), 0, 0),
                 new BoardAction.Connect(parentId.toString(), tempId, null, "curve", null, 2)));
         UUID createdId = report.createdNodes().get(0).id();
-        log.info("手动新建节点：boardId={} parentId={} shapeId={} level={}", boardId, parentId, createdId, level);
-        return shapeRepository.findById(createdId)
+        Shape created = shapeRepository.findById(createdId)
                 .orElseThrow(() -> new IllegalStateException("新建节点失败：" + createdId));
+        Shape parentAfter = shapeRepository.findById(parentId).orElse(parent);
+        log.info("手动新建节点：boardId={} parentId={} shapeId={} level={}", boardId, parentId, createdId, level);
+        return new CreateNodeResult(created, changedShapes(report, created, parentAfter),
+                report.createdEdgeList());
+    }
+
+    /** 合并本批重排节点与额外需要同步的节点，按 id 去重并保持插入顺序 */
+    private List<Shape> changedShapes(ApplyReport report, Shape... extra) {
+        Map<UUID, Shape> byId = new LinkedHashMap<>();
+        for (Shape shape : report.relocatedShapes()) {
+            byId.put(shape.getId(), shape);
+        }
+        for (Shape shape : extra) {
+            if (shape != null) {
+                byId.put(shape.getId(), shape);
+            }
+        }
+        return new ArrayList<>(byId.values());
     }
 
     /**
@@ -592,9 +618,14 @@ public class BoardActionApplier {
      * - 全新分量与孤立新节点：放到画布已有内容右侧；
      * - 未受影响的分量不动。
      */
-    private void relayoutTouched(Board board, Set<UUID> createdIds, Set<UUID> updatedIds) {
+    private List<Shape> relayoutTouched(Board board, Set<UUID> createdIds, Set<UUID> updatedIds) {
         // 不再显式 flush：紧随其后的查询会按 FlushMode.AUTO 自动刷出本批写入
         Graph graph = loadGraph(board.getId());
+        // 布局前快照：布局只修改实体字段，布局后对比即可得到真正移动/缩放的节点
+        Map<UUID, NodeSnapshot> before = new HashMap<>();
+        for (Shape shape : graph.shapes()) {
+            before.put(shape.getId(), NodeSnapshot.of(shape));
+        }
         // 新创建的节点
         Set<String> newIds = toStrings(createdIds);
         // 受影响的节点
@@ -631,7 +662,7 @@ public class BoardActionApplier {
         // 如果没有需要重排的分量，则返回
         // 由于调用这个函数前会检查，该情况基本不可能发生（防御编程）
         if (anchored.isEmpty() && fresh.isEmpty() && isolatedNew.isEmpty()) {
-            return;
+            return List.of();
         }
         // 只有「按放光标重新置」的节点才排除出已有包围盒，原地重排的分量仍算已有内容
         // 孤立新节点和全新分量不参与已有内容的包围盒计算
@@ -681,6 +712,32 @@ public class BoardActionApplier {
         }
         log.info("增量重排：boardId={} 原地分量={} 新分量={} 孤立新节点={}", board.getId(), anchored.size(),
                 fresh.size(), isolatedNew.size());
+        List<Shape> changed = new ArrayList<>();
+        for (Shape shape : graph.shapes()) {
+            NodeSnapshot old = before.get(shape.getId());
+            if (old != null && !old.sameAs(shape)) {
+                changed.add(shape);
+            }
+        }
+        return changed;
+    }
+
+    private record NodeSnapshot(double x, double y, double width, double height, String title, int level,
+            boolean collapsed) {
+        static NodeSnapshot of(Shape shape) {
+            return new NodeSnapshot(shape.getX(), shape.getY(), shape.getWidth(), shape.getHeight(),
+                    shape.getTitle(), shape.getLevel(), shape.isCollapsed());
+        }
+
+        boolean sameAs(Shape shape) {
+            return Double.compare(x, shape.getX()) == 0
+                    && Double.compare(y, shape.getY()) == 0
+                    && Double.compare(width, shape.getWidth()) == 0
+                    && Double.compare(height, shape.getHeight()) == 0
+                    && title.equals(shape.getTitle())
+                    && level == shape.getLevel()
+                    && collapsed == shape.isCollapsed();
+        }
     }
 
     /** 逻辑图里的思维导图分量：包含 level>0 的节点，使用 fork 节点和贝塞尔连线 */
@@ -825,17 +882,17 @@ public class BoardActionApplier {
         return new UpdateOutcome(true, relayout, shapeId);
     }
 
-    /** 连线：端点解析为真实 id，并校验两端都属于当前画布；返回是否真正生效 */
-    private boolean connect(UUID boardId, BoardAction.Connect action, Map<String, UUID> shapeIdMap,
+    /** 连线：端点解析为真实 id，并校验两端都属于当前画布；返回落库后的连线，失败返回 null */
+    private BoardEdge connect(UUID boardId, BoardAction.Connect action, Map<String, UUID> shapeIdMap,
             Map<UUID, Integer> nextSortOrders) {
         UUID fromShapeId = resolveShapeId(action.fromShapeId(), shapeIdMap);
         UUID toShapeId = resolveShapeId(action.toShapeId(), shapeIdMap);
         if (fromShapeId == null || toShapeId == null || fromShapeId.equals(toShapeId)) {
-            return false;
+            return null;
         }
         if (!nodeExistsInBoard(fromShapeId, boardId) || !nodeExistsInBoard(toShapeId, boardId)) {
             log.warn("忽略悬空连线：{} -> {}", fromShapeId, toShapeId);
-            return false;
+            return null;
         }
         // 新子节点必须可见：父节点折叠时先展开
         shapeRepository.findById(fromShapeId)
@@ -847,7 +904,7 @@ public class BoardActionApplier {
         nextSortOrders.put(fromShapeId, sortOrder + 1);
         edge.reorder(sortOrder, null);
         edgeRepository.save(edge);
-        return true;
+        return edge;
     }
 
     /** 每个父节点下一个可用的兄弟顺序：已有最大 sortOrder + 1，没有子节点时从 1 开始 */

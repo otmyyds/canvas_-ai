@@ -19,6 +19,7 @@ import org.slf4j.LoggerFactory;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.picturecreate.doccanvas.api.dto.BoardEdgeDtos.BoardEdgeResponse;
 import com.picturecreate.doccanvas.common.Result;
 import com.picturecreate.doccanvas.domain.Shape;
 import com.picturecreate.doccanvas.repository.ShapeRepository;
@@ -27,6 +28,7 @@ import com.picturecreate.doccanvas.service.CurrentUser;
 import com.picturecreate.doccanvas.service.CurrentUserService;
 import com.picturecreate.doccanvas.service.NotFoundException;
 import com.picturecreate.doccanvas.service.ShapeEditService;
+import com.picturecreate.doccanvas.service.ai.BoardActionApplier;
 
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -52,12 +54,13 @@ public class ShapeController {
 
     /** 新建节点（body: { parentId, title }）：parentId 为空时创建独立根节点，否则挂到父节点下并重排分量 */
     @PostMapping("/api/boards/{boardId}/shapes")
-    public Result<ShapeResponse> create(@PathVariable UUID boardId, @RequestBody ShapeCreateRequest body,
+    public Result<ShapeCreateResponse> create(@PathVariable UUID boardId, @RequestBody ShapeCreateRequest body,
             HttpServletRequest request) {
         CurrentUser user = currentUserService.resolve(request);
         log.info("新建图形节点：boardId={} parentId={} title={}", boardId, body.parentId(), body.title());
-        Shape shape = shapeEditService.createNode(boardId, user, body.parentId(), body.title());
-        return Result.success(ShapeResponse.from(shape));
+        BoardActionApplier.CreateNodeResult result = shapeEditService.createNode(boardId, user, body.parentId(),
+                body.title());
+        return Result.success(ShapeCreateResponse.from(result));
     }
 
     @GetMapping("/api/boards/{boardId}/shapes")
@@ -111,6 +114,18 @@ public class ShapeController {
                 .orElseThrow(() -> new NotFoundException("图形节点不存在"));
         // 思维导图分量删整棵子树并清理连线，剩余节点原地重排
         shapeEditService.delete(shape.getBoardId(), user, shapeId);
+    }
+
+    /** 新建节点的增量响应：前端据此合并节点/连线，不重新拉取整张画布 */
+    public record ShapeCreateResponse(ShapeResponse created, List<ShapeResponse> changedShapes,
+            List<BoardEdgeResponse> changedEdges) {
+
+        public static ShapeCreateResponse from(BoardActionApplier.CreateNodeResult result) {
+            return new ShapeCreateResponse(
+                    ShapeResponse.from(result.created()),
+                    result.changedShapes().stream().map(ShapeResponse::from).toList(),
+                    result.changedEdges().stream().map(BoardEdgeResponse::from).toList());
+        }
     }
 
     public record ShapeResponse(
