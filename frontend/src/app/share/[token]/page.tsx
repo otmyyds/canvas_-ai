@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useParams } from "next/navigation";
 import { Tldraw, createTLStore, parseTldrawJsonFile } from "tldraw";
 import type { Editor as TldrawEditor } from "@tldraw/editor";
 import { ArrowLeft, Loader2, Lock } from "lucide-react";
@@ -15,14 +16,11 @@ import { GhostButton } from "@/components/ui";
  * 分享画布只读页：凭 /share/{token} 无需登录查看画布快照 + 图形节点。
  * tldraw 以只读模式渲染（隐藏 UI + isReadonly），不可编辑。
  */
-export default function SharePage({ params }: { params: Promise<{ token: string }> }) {
-  const [token, setToken] = useState<string>();
+export default function SharePage() {
+  const params = useParams<{ token: string }>();
+  const token = Array.isArray(params.token) ? params.token[0] : params.token;
   const [board, setBoard] = useState<SharedBoard>();
   const [error, setError] = useState<string>();
-
-  useEffect(() => {
-    params.then(({ token }) => setToken(token));
-  }, [params]);
 
   useEffect(() => {
     if (!token) {

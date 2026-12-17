@@ -1,4 +1,6 @@
 import { T } from "@tldraw/validate";
+import { resizeBox } from "@tldraw/editor";
+import type { TLResizeInfo } from "@tldraw/editor";
 import {
   BaseBoxShapeUtil,
   BindingUtil,
@@ -48,6 +50,11 @@ import type { ReorderPlan } from "@/lib/whiteboard/logic-reorder";
 const FORK_FONT_SIZE = 22;
 const FORK_LINE_HEIGHT = TEXT_PROPS.lineHeight;
 const FORK_PADDING = 8;
+/** 手动调整时每边最大留白 16px，边框不能无限拉大 */
+const FORK_MAX_PADDING = 16;
+const FORK_MAX_WIDTH = 360;
+const FORK_MIN_WIDTH = 40;
+const FORK_MIN_HEIGHT = 30;
 /** 贝塞尔控制点水平偏移，对齐 Freeplane 的 XCTRL / CHILD_XCTRL */
 const PARENT_CTRL = 12;
 const CHILD_CTRL = 20;
@@ -236,6 +243,36 @@ function resetSubtree(editor: TldrawEditor) {
   }, { history: "ignore" });
 }
 
+/** 测量 fork 节点文字在指定宽度下的排版尺寸 */
+function measureForkText(
+  editor: TldrawEditor,
+  shape: MindmapNodeShape,
+  width: number,
+  maxWidth = Math.max(1, width - FORK_PADDING * 2)
+) {
+  const html = renderHtmlFromRichTextForMeasurement(editor, shape.props.richText);
+  return editor.textMeasure.measureHtml(html, {
+    ...TEXT_PROPS,
+    fontFamily: FONT_FAMILIES.draw,
+    fontSize: FORK_FONT_SIZE,
+    maxWidth,
+    padding: "0px"
+  });
+}
+
+/** 以文字完整显示为最小尺寸、最大内边距 16px/边计算合法宽高 */
+function forkNodeConstraints(editor: TldrawEditor, shape: MindmapNodeShape, width: number) {
+  const unwrapped = measureForkText(editor, shape, width, 100_000);
+  const contentWidth = Math.min(unwrapped.w, FORK_MAX_WIDTH - FORK_PADDING * 2);
+  const minWidth = Math.max(FORK_MIN_WIDTH, Math.min(FORK_MAX_WIDTH, contentWidth + FORK_PADDING * 2));
+  const maxWidth = Math.max(minWidth, Math.min(FORK_MAX_WIDTH, contentWidth + FORK_MAX_PADDING * 2));
+  const targetWidth = Math.min(maxWidth, Math.max(minWidth, width));
+  const measured = measureForkText(editor, shape, targetWidth);
+  const minHeight = Math.max(FORK_MIN_HEIGHT, Math.ceil(measured.h) + FORK_PADDING * 2);
+  const maxHeight = minHeight + (FORK_MAX_PADDING - FORK_PADDING) * 2;
+  return { minWidth, maxWidth, minHeight, maxHeight };
+}
+
 /** fork 节点：只渲染文字，双击原地编辑 */
 export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
   static type = "mindmap-node" as const;
@@ -259,9 +296,22 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
     return true;
   }
 
-  /** 固定格式：不允许拖拽改尺寸，尺寸由后端按标题重算 */
+  /** 允许调整节点盒子，但由文字排版约束最小尺寸和最大留白 */
   canResize(): boolean {
-    return false;
+    return true;
+  }
+
+  onResize(shape: MindmapNodeShape, info: TLResizeInfo<MindmapNodeShape>): TLShapePartial<MindmapNodeShape> {
+    const constraints = forkNodeConstraints(this.editor, shape, shape.props.w);
+    const resized = resizeBox(shape, info, constraints);
+    return {
+      ...resized,
+      props: {
+        ...shape.props,
+        w: resized.props.w,
+        h: resized.props.h
+      }
+    };
   }
 
   /**
@@ -318,24 +368,20 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
   }
 
   /**
-   * 用户改名时按当前宽度重新测量文字高度，必要时加高盒子，避免文字被裁切。
-   * 宽度随后端重排修正，这里只处理高度。
+   * 文本或尺寸变化时，把节点宽高夹紧在文字贴合到最大留白之间。
+   * 前端先做即时约束，后端 updateFields 仍会最终校验。
    */
   onBeforeUpdate(prev: MindmapNodeShape, next: MindmapNodeShape): MindmapNodeShape | void {
-    if (prev.props.richText === next.props.richText) {
+    if (prev.props.richText === next.props.richText
+      && prev.props.w === next.props.w
+      && prev.props.h === next.props.h) {
       return;
     }
-    const html = renderHtmlFromRichTextForMeasurement(this.editor, next.props.richText);
-    const measured = this.editor.textMeasure.measureHtml(html, {
-      ...TEXT_PROPS,
-      fontFamily: FONT_FAMILIES.draw,
-      fontSize: FORK_FONT_SIZE,
-      maxWidth: Math.max(1, next.props.w - FORK_PADDING * 2),
-      padding: "0px"
-    });
-    const minHeight = Math.ceil(measured.h) + FORK_PADDING * 2;
-    if (next.props.h < minHeight) {
-      return { ...next, props: { ...next.props, h: minHeight } };
+    const constraints = forkNodeConstraints(this.editor, next, next.props.w);
+    const width = Math.min(constraints.maxWidth, Math.max(constraints.minWidth, next.props.w));
+    const height = Math.min(constraints.maxHeight, Math.max(constraints.minHeight, next.props.h));
+    if (Math.abs(width - next.props.w) > 0.01 || Math.abs(height - next.props.h) > 0.01) {
+      return { ...next, props: { ...next.props, w: width, h: height } };
     }
   }
 

@@ -32,8 +32,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         String token = null;
         if (authHeader != null && authHeader.startsWith("Bearer ")) {
             token = authHeader.substring(7);
-        } else if (request.getParameter("token") != null && !request.getParameter("token").isBlank()) {
-            // 图片/资源直链：<img src> 无法带 header，用 query param 传 token
+        } else if (isContentRequest(request) && request.getParameter("token") != null
+                && !request.getParameter("token").isBlank()) {
+            // 图片/资源直链：<img src> 无法带 header，只允许内容资源 URL 使用 query token
             token = request.getParameter("token");
         }
         if (token != null) {
@@ -47,5 +48,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             }
         }
         chain.doFilter(request, response);
+    }
+
+    /** 只允许封面、图片内容和资料内容直链通过 query token 认证。 */
+    private boolean isContentRequest(HttpServletRequest request) {
+        String uri = request.getRequestURI();
+        return uri != null && uri.matches("^/api/boards/[^/]+/(cover|assets/[^/]+/content|files/[^/]+/content)$");
     }
 }

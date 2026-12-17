@@ -440,6 +440,29 @@ public class BoardActionApplier {
         return shape;
     }
 
+    /**
+     * 用户手动调整逻辑图 fork 节点尺寸后，由服务端按文字排版范围夹紧。
+     * 非逻辑图分量不处理，保持普通 geo 节点自由尺寸语义。
+     */
+    public void clampManualForkSize(UUID boardId, Shape shape) {
+        Board board = boardRepository.findById(boardId).orElse(null);
+        if (board == null || board.getLayoutStyle() != BoardLayoutStyle.LOGIC) {
+            return;
+        }
+        Graph graph = loadGraph(boardId);
+        String id = shape.getId().toString();
+        if (!graph.shapeById().containsKey(id)) {
+            return;
+        }
+        List<String> component = componentOf(graph, id);
+        if (!isLogicForkComponent(board, graph, component)) {
+            return;
+        }
+        NodeSizeEstimator.NodeSize size = NodeSizeEstimator.clampFork(
+                shape.getTitle(), shape.getWidth(), shape.getHeight());
+        shape.resizeTo(size.width(), size.height());
+    }
+
     /** 只重排指定节点所在连通分量，按原包围盒锚定，避免整张画布重排 */
     private void relayoutComponent(Board board, UUID shapeId) {
         Graph graph = loadGraph(board.getId());
@@ -767,10 +790,15 @@ public class BoardActionApplier {
                 continue;
             }
             if (fork) {
-                // 逻辑图fork节点的文字精确收缩
-                NodeSizeEstimator.NodeSize size = NodeSizeEstimator.estimateFork(shape.getTitle());
-                // 重置fork节点边框大小
-                shape.resizeTo(size.width(), size.height());
+                if (shape.isManualSize()) {
+                    NodeSizeEstimator.NodeSize size = NodeSizeEstimator.clampFork(
+                            shape.getTitle(), shape.getWidth(), shape.getHeight());
+                    shape.resizeTo(size.width(), size.height());
+                } else {
+                    // 默认自动贴合文字
+                    NodeSizeEstimator.NodeSize size = NodeSizeEstimator.estimateFork(shape.getTitle());
+                    shape.resizeTo(size.width(), size.height());
+                }
             } else {
                 NodeSizeEstimator.NodeSize size = NodeSizeEstimator.estimate(shape.getTitle());
                 shape.growTo(size.width(), size.height());

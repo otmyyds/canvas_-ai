@@ -1,6 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Loader2, Share2 } from "lucide-react";
 import { api, authUser } from "@/lib/api";
@@ -10,10 +10,6 @@ import { useTaskStream } from "@/lib/use-task-stream";
 import { WhiteboardEditor } from "@/components/whiteboard/whiteboard-editor";
 import { ThemePicker } from "@/components/theme-picker";
 import { GhostButton } from "@/components/ui";
-
-type BoardPageProps = {
-  params: Promise<{ boardId: string }>;
-};
 
 /** 能力信息加载失败时按最保守的本地画布处理，避免误调已关闭的 AI/上传接口 */
 const DEFAULT_FEATURES: MetaFeatures = {
@@ -50,12 +46,9 @@ function saveAgentSessionId(boardId: string, sessionId: string) {
   }
 }
 
-export default function BoardPage({ params }: BoardPageProps) {
-  const [boardId, setBoardId] = useState<string>();
-
-  useEffect(() => {
-    params.then(({ boardId }) => setBoardId(boardId));
-  }, [params]);
+export default function BoardPage() {
+  const params = useParams<{ boardId: string }>();
+  const boardId = Array.isArray(params.boardId) ? params.boardId[0] : params.boardId;
 
   if (!boardId) {
     return (

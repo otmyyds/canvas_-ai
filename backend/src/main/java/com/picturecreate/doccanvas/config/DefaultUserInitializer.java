@@ -13,11 +13,11 @@ import com.picturecreate.doccanvas.domain.UserAccount;
 import com.picturecreate.doccanvas.repository.UserAccountRepository;
 
 /**
- * 启动时确保演示账号存在：不存在则创建，已存在则跳过。
+ * 启动时确保开发演示账号存在：只在 dev profile 创建，避免生产环境出现已知默认密码。
  * 登录页默认填入该账号，方便本地直接体验。
  */
 @Component
-@Profile("!lite")
+@Profile("dev")
 public class DefaultUserInitializer implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(DefaultUserInitializer.class);

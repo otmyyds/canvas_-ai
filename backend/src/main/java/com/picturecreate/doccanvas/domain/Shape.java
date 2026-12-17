@@ -59,6 +59,10 @@ public class Shape extends BaseEntity {
     @Column(nullable = false)
     private boolean collapsed;
 
+    /** 逻辑图 fork 节点是否由用户手动调整过尺寸；布局时保留合法范围 */
+    @Column(name = "manual_size", nullable = false)
+    private boolean manualSize;
+
     protected Shape() {
     }
 
@@ -117,6 +121,15 @@ public class Shape extends BaseEntity {
     /** 设置折叠状态：折叠后后代节点由布局层排除 */
     public void collapse(boolean collapsed) {
         this.collapsed = collapsed;
+    }
+
+    public boolean isManualSize() {
+        return manualSize;
+    }
+
+    /** 用户手动调整尺寸后标记；标题变化时由布局重新夹紧到合法范围 */
+    public void markManualSize(boolean manualSize) {
+        this.manualSize = manualSize;
     }
 
     /** 更新节点坐标（思维导图扩展后整树重排时用） */

@@ -29,6 +29,9 @@ public final class NodeSizeEstimator {
     /** 逻辑图 fork 节点：无边框，四周各 8px 内边距，尺寸随标题收缩 */
     private static final double FORK_H_PADDING = 16;
     private static final double FORK_V_PADDING = 16;
+    /** 手动调整时允许的最大内边距：每边 16px（总内边距 32px），避免无限留白 */
+    private static final double FORK_MAX_H_PADDING = 32;
+    private static final double FORK_MAX_V_PADDING = 32;
     private static final double FORK_MIN_W = 40;
     private static final double FORK_MIN_H = 30;
     private static final double FORK_MAX_W = 360;
@@ -62,6 +65,35 @@ public final class NodeSizeEstimator {
     /** 按标题估算逻辑图 fork 节点的尺寸：无边框、小内边距，宽度随文字收缩 */
     public static NodeSize estimateFork(String title) {
         return estimate(title, FORK_H_PADDING, FORK_V_PADDING, FORK_MIN_W, FORK_MIN_H, FORK_MAX_W);
+    }
+
+    /**
+     * 手动调整逻辑图 fork 节点尺寸时的约束：
+     * 宽度/高度不能小于文字贴合尺寸，最大内边距为每边 16px。
+     */
+    public static NodeSize clampFork(String title, double requestedWidth, double requestedHeight) {
+        String text = title == null ? "" : title;
+        String[] lines = text.isEmpty() ? new String[] { "" } : text.split("\\r?\\n", -1);
+        double maxLineWidth = 0;
+        for (String line : lines) {
+            maxLineWidth = Math.max(maxLineWidth, lineWidth(line));
+        }
+        double minWidth = clamp(maxLineWidth + WIDTH_TOLERANCE + FORK_H_PADDING, FORK_MIN_W, FORK_MAX_W);
+        double maxWidth = clamp(maxLineWidth + WIDTH_TOLERANCE + FORK_MAX_H_PADDING, minWidth, FORK_MAX_W);
+        double width = clamp(requestedWidth, minWidth, maxWidth);
+        double minHeight = forkHeight(lines, width, FORK_V_PADDING);
+        double maxHeight = forkHeight(lines, width, FORK_MAX_V_PADDING);
+        double height = clamp(requestedHeight, minHeight, maxHeight);
+        return new NodeSize(width, height);
+    }
+
+    private static double forkHeight(String[] lines, double width, double vPadding) {
+        double usableWidth = Math.max(1, width - FORK_H_PADDING);
+        int rows = 0;
+        for (String line : lines) {
+            rows += wrapRows(line, usableWidth);
+        }
+        return Math.max(FORK_MIN_H, rows * LINE_HEIGHT + vPadding);
     }
 
     /** 计算出这个节点title占满一整行需要的宽度和高度 **/

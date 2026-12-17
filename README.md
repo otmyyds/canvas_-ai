@@ -120,7 +120,7 @@ docker compose -f infra/docker-compose.yml up -d
 
 # 后端：另开一个终端，先导出 .env
 set -a; source .env; set +a
-mvn -f backend/pom.xml spring-boot:run
+mvn -f backend/pom.xml -Dspring-boot.run.profiles=dev spring-boot:run
 
 # 前端：再开一个终端
 npm --prefix frontend install
@@ -134,7 +134,7 @@ npm --prefix frontend run dev
 - RustFS 控制台：http://localhost:9001
 
 ![完整 AI 版登录页](./assets/readme/05-login.png)
-<sub>完整 AI 版登录页。默认账号 `admin@doccanvas.com / DocCanvas123` 仅用于本地开发，公网部署前必须修改或删除。</sub>
+<sub>完整 AI 版登录页。`dev` profile 的开发默认账号为 `admin@doccanvas.com / DocCanvas123`，仅用于本地开发，公网部署前必须修改或删除。</sub>
 
 ## 配置说明
 

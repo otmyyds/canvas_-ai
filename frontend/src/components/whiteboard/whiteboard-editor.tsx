@@ -10,6 +10,7 @@ import {
   toRichText
 } from "tldraw";
 import type { Editor as TldrawEditor } from "@tldraw/editor";
+import { useEditorComponents } from "@tldraw/editor";
 import {
   ArrowRight,
   ChevronDown,
@@ -45,6 +46,7 @@ import { api } from "@/lib/api";
 import { GhostButton, ToolButton } from "@/components/ui";
 import { SourcePanel } from "@/components/board/source-panel";
 import { TaskPanel } from "@/components/board/task-panel";
+import { ExportDialog, type ExportFormat, type ExportScope } from "@/components/board/export-dialog";
 import { ElementInspector } from "@/components/whiteboard/element-inspector";
 import { MindmapCollapse } from "@/components/whiteboard/mindmap-collapse";
 import {
@@ -72,6 +74,15 @@ import { adoptFreeStructures } from "@/lib/whiteboard/structure-adoption";
 
 /** 匹配 AI 元素的真实 id（标准 uuid），用于区分 AI 生成的图形节点与手动绘制的元素 */
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * tldraw 的 ContextMenu 组件本身负责包住 Canvas；直接替换成 null 会导致画布不渲染。
+ * 这里保留 Canvas，只禁用默认右键菜单，避免默认删除/导出绕过后端逻辑。
+ */
+function CanvasOnlyContextMenu() {
+  const { Canvas } = useEditorComponents();
+  return Canvas ? <Canvas /> : null;
+}
 
 /** 活跃任务状态：计划执行期间暂停快照保存，避免中间状态落库 */
 const ACTIVE_TASK_STATUSES = new Set(["CREATED", "QUEUED", "RUNNING", "ABORTING"]);
@@ -255,6 +266,10 @@ export function WhiteboardEditor({
   const editingShapeRef = useRef<string | null>(null);
   // 计划执行期间挂起的保存标记：计划结束后再统一落盘，避免回退前的中间状态覆盖恢复出的快照
   const pendingSaveRef = useRef(false);
+  // 画布编辑版本：保存期间如果又发生编辑，保存完成后不能把 dirty 误清掉
+  const dirtyRef = useRef(false);
+  const editVersionRef = useRef(0);
+  const saveInFlightRef = useRef<Promise<void> | null>(null);
   const planActiveRef = useRef(false);
   const prevPlanActiveRef = useRef(false);
   // 已完成的强制重载信号值，避免同一信号重复载入（严格模式下首次被取消时可重试）
@@ -410,7 +425,7 @@ export function WhiteboardEditor({
     coverBusyRef.current = true;
     const task = (async () => {
       try {
-        const result = await editor.toImage(shapeIds, { format: "png" });
+        const result = await editor.toImage(shapeIds, { format: "png", pixelRatio: 1 });
         const bitmap = await createImageBitmap(result.blob);
         const scale = Math.min(1, 640 / bitmap.width, 400 / bitmap.height);
         const canvas = document.createElement("canvas");
@@ -450,27 +465,58 @@ export function WhiteboardEditor({
     return task;
   }, [boardId]);
 
-  const saveSnapshot = useCallback(async () => {
+  const saveSnapshot = useCallback(async (force = false, refreshCover = true) => {
     const editor = editorRef.current;
     if (!editor) {
       return;
     }
+    if (!force && !dirtyRef.current && !pendingSaveRef.current) {
+      return;
+    }
+    if (saveInFlightRef.current) {
+      await saveInFlightRef.current;
+      if (!force && !dirtyRef.current && !pendingSaveRef.current) {
+        return;
+      }
+    }
 
+    const version = editVersionRef.current;
+    const task = (async () => {
+      try {
+        const snapshotJson = await serializeTldrawJson(editor);
+        await api.saveSnapshot(boardId, snapshotJson);
+        if (editVersionRef.current === version) {
+          dirtyRef.current = false;
+          pendingSaveRef.current = false;
+        } else {
+          // 保存期间用户又改了画布：保留 dirty，后续防抖会再保存一次
+          dirtyRef.current = true;
+        }
+        setSaveStatus("saved");
+        setMessage("画布已保存");
+        // 自动保存顺带更新封面；退出路径不在这里重复触发
+        if (refreshCover) {
+          void updateCover(false);
+        }
+      } catch {
+        setSaveStatus("error");
+        setMessage("画布保存失败，请稍后重试");
+      }
+    })();
+    saveInFlightRef.current = task;
     try {
-      const snapshotJson = await serializeTldrawJson(editor);
-      await api.saveSnapshot(boardId, snapshotJson);
-      pendingSaveRef.current = false;
-      setSaveStatus("saved");
-      setMessage("画布已保存");
-      // 画布保存成功后顺带更新封面；内部有 30 秒节流，不会阻塞保存
-      void updateCover(false);
-    } catch {
-      setSaveStatus("error");
-      setMessage("画布保存失败，请稍后重试");
+      await task;
+    } finally {
+      if (saveInFlightRef.current === task) {
+        saveInFlightRef.current = null;
+      }
     }
   }, [boardId, updateCover]);
 
-  /** 退出画布前强制保存并更新封面，避免工作台卡片显示旧封面 */
+  /**
+   * 退出画布：只等待快照保存，不等待封面渲染。
+   * 封面改为后台任务，避免大画布退出时被 editor.toImage 和上传阻塞。
+   */
   const flushForExit = useCallback(async () => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
@@ -480,20 +526,18 @@ export function WhiteboardEditor({
     if (!editor) {
       return;
     }
-    try {
-      const snapshotJson = await serializeTldrawJson(editor);
-      await api.saveSnapshot(boardId, snapshotJson);
-      pendingSaveRef.current = false;
-      setSaveStatus("saved");
-    } catch {
-      setSaveStatus("error");
+    if (saveInFlightRef.current) {
+      await saveInFlightRef.current;
     }
-    // 如果已有封面任务在跑，先等它结束，再按最新画布生成一次
-    if (coverBusyRef.current && coverPromiseRef.current) {
-      await coverPromiseRef.current;
+    if (dirtyRef.current || pendingSaveRef.current) {
+      await saveSnapshot(true, false);
     }
-    await updateCover(true);
-  }, [boardId, updateCover]);
+    // 封面不阻塞路由跳转；已有封面任务时等它结束后再按最新画布更新
+    const coverTask = coverBusyRef.current && coverPromiseRef.current
+      ? coverPromiseRef.current.finally(() => updateCover(true))
+      : updateCover(true);
+    void coverTask.catch(() => undefined);
+  }, [saveSnapshot, updateCover]);
 
   useEffect(() => {
     onFlushReady?.(flushForExit);
@@ -513,10 +557,16 @@ export function WhiteboardEditor({
     if (!editor) {
       return;
     }
+    const version = editVersionRef.current;
     try {
       const snapshotJson = await serializeTldrawJson(editor);
       await api.saveSnapshot(boardId, snapshotJson);
-      pendingSaveRef.current = false;
+      if (editVersionRef.current === version) {
+        dirtyRef.current = false;
+        pendingSaveRef.current = false;
+      } else {
+        dirtyRef.current = true;
+      }
       setSaveStatus("saved");
       setMessage("画布已保存");
     } catch (error) {
@@ -527,6 +577,8 @@ export function WhiteboardEditor({
   }, [boardId]);
 
   const queueSave = useCallback(() => {
+    editVersionRef.current += 1;
+    dirtyRef.current = true;
     // 计划执行期间不写服务端：回退会重建画布，中间快照落库会覆盖恢复结果
     if (planActiveRef.current) {
       pendingSaveRef.current = true;
@@ -625,7 +677,7 @@ export function WhiteboardEditor({
     return () => {
       cancelled = true;
     };
-  }, [boardId, boardTitle, editorReady, fitInitialView, layoutStyle, mergeAssets, queueSave]);
+  }, [boardId, boardTitle, editorReady, fitInitialView, layoutStyle, mergeAssets, queueSave, seedSyncedShapes]);
 
   // 计划结束时处理执行期间挂起的保存：成功的计划才落盘；
   // 失败/中断时后端已回退画布，由 reloadSignal 载入恢复后的快照，本地状态直接丢弃
@@ -734,7 +786,7 @@ export function WhiteboardEditor({
     return () => {
       cancelled = true;
     };
-  }, [boardId, canvasRevision, edges, editorReady, layoutStyle, queueSave, shapes]);
+  }, [assets, boardId, canvasRevision, edges, editorReady, layoutStyle, queueSave, shapes]);
 
   // AI 任务完成后把新生成的图片资产并入画布
   useEffect(() => {
@@ -968,7 +1020,7 @@ export function WhiteboardEditor({
   // 监听选中变化，把选中的图形节点真实 id 上报给父组件
   // 映射规则与 deleteSelected 一致：geo 节点去掉 "shape:" 前缀取真实 id
   useEffect(() => {
-    if (!editorReady || !onSelectionChange) {
+    if (!editorReady) {
       return;
     }
     const editor = editorRef.current;
@@ -976,6 +1028,10 @@ export function WhiteboardEditor({
       return;
     }
     const sync = () => {
+      setHasCanvasSelection(editor.getSelectedShapeIds().length > 0);
+      if (!onSelectionChange) {
+        return;
+      }
       const shapeIds = new Set<string>();
       for (const id of editor.getSelectedShapeIds()) {
         const shape = editor.getShape(id);
@@ -1363,6 +1419,8 @@ export function WhiteboardEditor({
 
   const [shapeOpen, setShapeOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [hasCanvasSelection, setHasCanvasSelection] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [layoutBusy, setLayoutBusy] = useState(false);
   const [collapseBusy, setCollapseBusy] = useState(false);
@@ -1434,53 +1492,68 @@ export function WhiteboardEditor({
     [boardId, edges, layoutBusy, onLayoutStyleChange, shapes]
   );
 
-  const exportPng = useCallback(async () => {
-    const editor = editorRef.current;
-    if (!editor) {
-      return;
-    }
-    try {
-      const result = await editor.toImage([...editor.getCurrentPageShapeIds()], { format: "png" });
-      const url = URL.createObjectURL(result.blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${boardTitle || "画布"}.png`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setMessage("画布已导出为 PNG");
-    } catch {
-      setMessage("PNG 导出失败");
-    }
-  }, [boardTitle]);
-
-  // 把 AI 图形节点导出为 Markdown 标题大纲（标题取 tldraw 当前文字，层级用后端 level）
-  const exportMarkdown = useCallback(() => {
-    const editor = editorRef.current;
-    const lines: string[] = [];
-    for (const node of shapes) {
-      let title = node.title;
-      if (editor) {
-        const shape = editor.getShape(createShapeId(node.id));
-        if (shape && (shape.type === "geo" || shape.type === "mindmap-node")) {
-          title = editor.getShapeUtil(shape).getText(shape) ?? node.title;
-        }
+  /** 统一视觉导出：PNG/SVG 可按整张/选中/透明导出，Markdown 只导出结构化节点。 */
+  const runExport = useCallback(
+    async ({ format, scope, transparent }: { format: ExportFormat; scope: ExportScope; transparent: boolean }) => {
+      const editor = editorRef.current;
+      if (!editor) {
+        return;
       }
-      const depth = Math.min(Math.max(node.level, 0), 5);
-      lines.push(`${"#".repeat(depth + 1)} ${title}`);
-    }
-    if (lines.length === 0) {
-      setMessage("画布暂无图形节点可导出");
-      return;
-    }
-    const blob = new Blob([lines.join("\n\n")], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${boardTitle || "画布"}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
-    setMessage("画布已导出为 Markdown");
-  }, [boardTitle, shapes]);
+      const selectedIds = editor.getSelectedShapeIds();
+      if (scope === "selection" && selectedIds.length === 0) {
+        setMessage("请先选中要导出的元素");
+        return;
+      }
+
+      if (format === "markdown") {
+        const selectedRawIds = scope === "selection"
+          ? new Set(selectedIds.map((id) => String(id).replace(/^shape:/, "")))
+          : null;
+        const lines: string[] = [];
+        for (const node of shapes) {
+          if (selectedRawIds && !selectedRawIds.has(node.id)) {
+            continue;
+          }
+          let title = node.title;
+          const shape = editor.getShape(createShapeId(node.id));
+          if (shape && (shape.type === "geo" || shape.type === "mindmap-node")) {
+            title = editor.getShapeUtil(shape).getText(shape) ?? node.title;
+          }
+          const depth = Math.min(Math.max(node.level, 0), 5);
+          lines.push(`${"#".repeat(depth + 1)} ${title}`);
+        }
+        if (lines.length === 0) {
+          setMessage("没有可导出的结构化节点");
+          return;
+        }
+        downloadBlob(
+          new Blob([lines.join("\n\n")], { type: "text/markdown;charset=utf-8" }),
+          `${boardTitle || "画布"}.md`
+        );
+        setMessage("画布已导出为 Markdown");
+        setExportOpen(false);
+        return;
+      }
+
+      const ids = scope === "selection" ? selectedIds : [...editor.getCurrentPageShapeIds()];
+      if (ids.length === 0) {
+        setMessage("画布暂无元素可导出");
+        return;
+      }
+      setExportBusy(true);
+      try {
+        const result = await editor.toImage(ids, { format, background: !transparent });
+        downloadBlob(result.blob, `${boardTitle || "画布"}.${format}`);
+        setMessage(`画布已导出为 ${format.toUpperCase()}`);
+        setExportOpen(false);
+      } catch {
+        setMessage(`${format.toUpperCase()} 导出失败`);
+      } finally {
+        setExportBusy(false);
+      }
+    },
+    [boardTitle, shapes]
+  );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [sourceOpen, setSourceOpen] = useState(false);
@@ -1687,52 +1760,25 @@ export function WhiteboardEditor({
             <RefreshCw className="h-4 w-4" />
             刷新
           </ToolButton>
-          <ToolButton className="w-8 px-0" onClick={() => void saveSnapshot()} title="立即保存">
+          <ToolButton className="w-8 px-0" onClick={() => void saveSnapshot(true)} title="立即保存">
             <Save className="h-4 w-4" />
           </ToolButton>
           <ToolButton onClick={() => void updateCover(true)} title="生成并更新工作台封面">
             <FileImage className="h-4 w-4" />
             封面
           </ToolButton>
-          <div className="relative">
-            <ToolButton
-              active={exportOpen}
-              onClick={() => {
-                setExportOpen((value) => !value);
-                setShapeOpen(false);
-                setLayoutOpen(false);
-              }}
-              title="导出画布"
-            >
-              <Download className="h-4 w-4" />
-              导出
-              <ChevronDown className="h-3 w-3 text-ink/35" />
-            </ToolButton>
-            {exportOpen ? (
-              <div className="menu-panel absolute right-0 top-full z-30 mt-1 w-40 rounded-lg border border-ink/10 bg-white p-1 shadow-lg">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportOpen(false);
-                    void exportPng();
-                  }}
-                  className="block w-full rounded-md px-2 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5"
-                >
-                  导出 PNG
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportOpen(false);
-                    exportMarkdown();
-                  }}
-                  className="block w-full rounded-md px-2 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5"
-                >
-                  导出 Markdown
-                </button>
-              </div>
-            ) : null}
-          </div>
+          <ToolButton
+            active={exportOpen}
+            onClick={() => {
+              setExportOpen(true);
+              setShapeOpen(false);
+              setLayoutOpen(false);
+            }}
+            title="导出画布"
+          >
+            <Download className="h-4 w-4" />
+            导出
+          </ToolButton>
 
           <span className="mx-0.5 h-6 w-px bg-ink/10" />
 
@@ -1792,6 +1838,7 @@ export function WhiteboardEditor({
             className="h-full w-full"
             shapeUtils={whiteboardShapeUtils}
             bindingUtils={whiteboardBindingUtils}
+            components={{ ContextMenu: CanvasOnlyContextMenu }}
           />
           {taskRunning ? (
             <div
@@ -1824,6 +1871,14 @@ export function WhiteboardEditor({
           selectionCount={selectionCount}
         />
       ) : null}
+
+      <ExportDialog
+        open={exportOpen}
+        hasSelection={hasCanvasSelection}
+        exporting={exportBusy}
+        onClose={() => setExportOpen(false)}
+        onExport={runExport}
+      />
     </div>
   );
 }
@@ -1878,6 +1933,16 @@ function viewportPlacement(editor: TldrawEditor, index: number) {
     x: center.x - 170 + column * 240,
     y: center.y - 110 + row * 180
   };
+}
+
+/** 触发浏览器下载；导出统一走这里，避免各导出入口重复创建对象 URL。 */
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 function saveStatusText(status: SaveStatus) {

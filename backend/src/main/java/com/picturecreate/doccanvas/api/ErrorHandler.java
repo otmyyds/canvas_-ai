@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import com.picturecreate.doccanvas.common.Result;
 import com.picturecreate.doccanvas.service.NotFoundException;
 import com.picturecreate.doccanvas.service.QuotaExceededException;
+import com.picturecreate.doccanvas.service.UnauthorizedException;
 import com.picturecreate.doccanvas.service.ai.llm.ModelBusyException;
 
 @RestControllerAdvice
@@ -27,6 +28,12 @@ public class ErrorHandler {
     ResponseEntity<Result<Void>> notFound(NotFoundException exception) {
         log.warn("资源不存在：{}", exception.getMessage());
         return error(HttpStatus.NOT_FOUND, safeMessage(exception.getMessage(), "资源不存在"));
+    }
+
+    @ExceptionHandler(UnauthorizedException.class)
+    ResponseEntity<Result<Void>> unauthorized(UnauthorizedException exception) {
+        log.warn("未认证访问：{}", exception.getMessage());
+        return error(HttpStatus.UNAUTHORIZED, safeMessage(exception.getMessage(), "未登录或登录已过期"));
     }
 
     @ExceptionHandler(ModelBusyException.class)

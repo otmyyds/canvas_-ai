@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Client, IMessage, StompSubscription } from "@stomp/stompjs";
-import { API_BASE } from "@/lib/api";
+import { API_BASE, authToken } from "@/lib/api";
 import type { TaskEvent } from "@/lib/types";
 
 /** WebSocket 连接状态 */
@@ -43,6 +43,10 @@ export function useTaskStream(boardId: string, onEvent: (event: TaskEvent) => vo
       setState("idle");
       return;
     }
+    if (!authToken.get()) {
+      setState("error");
+      return;
+    }
     let client: Client | undefined;
     let subscription: StompSubscription | undefined;
     let disposed = false;
@@ -56,8 +60,16 @@ export function useTaskStream(boardId: string, onEvent: (event: TaskEvent) => vo
           return;
         }
         const SockJS = sockjsModule.default;
+        const token = authToken.get();
         client = new stomp.Client({
           webSocketFactory: () => new SockJS(`${API_BASE}/ws`),
+          connectHeaders: token ? { Authorization: `Bearer ${token}` } : {},
+          beforeConnect: () => {
+            const latest = authToken.get();
+            if (client) {
+              client.connectHeaders = latest ? { Authorization: `Bearer ${latest}` } : {};
+            }
+          },
           reconnectDelay: 2500, // 断线 2.5s 后重连
           heartbeatIncoming: 10000, // 期望收到心跳间隔
           heartbeatOutgoing: 10000, // 发送心跳间隔

@@ -1,7 +1,5 @@
 package com.picturecreate.doccanvas.service;
 
-import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 import org.springframework.security.core.Authentication;
@@ -12,7 +10,6 @@ import org.springframework.transaction.annotation.Transactional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.picturecreate.doccanvas.domain.UserAccount;
 import com.picturecreate.doccanvas.repository.UserAccountRepository;
 
 import jakarta.servlet.http.HttpServletRequest;
@@ -28,21 +25,19 @@ public class CurrentUserService {
         this.userAccountRepository = userAccountRepository;
     }
 
+    /**
+     * 只接受验签后的 JWT 认证用户。
+     * 请求头兜底（X-User-Email / demo@example.com）已删除：正常业务页面必须先登录，
+     * 否则这里直接返回未认证，避免被伪造请求头冒充。
+     */
     @Transactional
     public CurrentUser resolve(HttpServletRequest request) {
-        // 优先：JWT 认证用户
         CurrentUser authenticated = authenticatedUser();
-        if (authenticated != null) {
-            log.debug("通过 JWT 解析用户：userId={}", authenticated.id());
-            return authenticated;
+        if (authenticated == null) {
+            throw new UnauthorizedException("未登录或登录已过期");
         }
-        // 兼容：请求头（本地开发 / 旧客户端）
-        String email = headerOrDefault(request, "X-User-Email", "demo@example.com");
-        String displayName = headerOrDefault(request, "X-User-Name", "演示用户");
-        UserAccount user = userAccountRepository.findByEmail(email)
-                .orElseGet(() -> userAccountRepository.save(new UserAccount(email, displayName)));
-        log.debug("通过请求头解析用户：userId={} email={}", user.getId(), email);
-        return new CurrentUser(user.getId(), user.getEmail(), user.getDisplayName());
+        log.debug("通过 JWT 解析用户：userId={}", authenticated.id());
+        return authenticated;
     }
 
     /**
@@ -62,18 +57,5 @@ public class CurrentUserService {
         return userAccountRepository.findById(userId)
                 .map(user -> new CurrentUser(user.getId(), user.getEmail(), user.getDisplayName()))
                 .orElse(null);
-    }
-
-    private String headerOrDefault(HttpServletRequest request, String header, String fallback) {
-        String value = request.getHeader(header);
-        if (value == null || value.isBlank()) {
-            return fallback;
-        }
-        // 前端对非 ASCII 展示名做了 encodeURIComponent，这里还原
-        try {
-            return URLDecoder.decode(value, StandardCharsets.UTF_8);
-        } catch (IllegalArgumentException exception) {
-            return value;
-        }
     }
 }

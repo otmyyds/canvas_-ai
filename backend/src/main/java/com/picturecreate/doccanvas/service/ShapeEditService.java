@@ -68,7 +68,14 @@ public class ShapeEditService {
         Shape shape = shapeRepository.findById(shapeId)
                 .filter(found -> found.getBoardId().equals(boardId))
                 .orElseThrow(() -> new NotFoundException("图形节点不存在"));
+        double oldWidth = shape.getWidth();
+        double oldHeight = shape.getHeight();
         shape.applyUserEdit(title, x, y, width, height);
+        boolean sizeChanged = Math.abs(oldWidth - width) > 0.01 || Math.abs(oldHeight - height) > 0.01;
+        if (sizeChanged) {
+            shape.markManualSize(true);
+            actionApplier.clampManualForkSize(boardId, shape);
+        }
         if (visualJson != null) {
             shape.applyVisual(visualJson);
         }

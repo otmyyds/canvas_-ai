@@ -60,8 +60,8 @@ public class ShareService {
         boardRepository.findByIdAndOwnerId(boardId, user.id())
                 .orElseThrow(() -> new NotFoundException("画布不存在"));
         String token = UUID.randomUUID().toString().replace("-", "");
-        ShareLink link = shareLinkRepository.save(new ShareLink(boardId, user.id(), token, PERMISSION_READONLY));
-        log.info("生成分享链接：boardId={} token={}", boardId, token);
+        shareLinkRepository.save(new ShareLink(boardId, user.id(), token, PERMISSION_READONLY));
+        log.info("生成分享链接：boardId={} token={}", boardId, maskToken(token));
         return new ShareLinkResponse(token);
     }
 
@@ -84,8 +84,16 @@ public class ShareService {
         String snapshotJson = snapshotRepository.findFirstByBoardIdOrderByCreatedAtDesc(link.getBoardId())
                 .map(BoardSnapshot::getSnapshotJson)
                 .orElse(null);
-        log.info("读取分享画布：token={} 图形数={} 连线数={}", token, shapes.size(), edges.size());
+        log.info("读取分享画布：token={} 图形数={} 连线数={}", maskToken(token), shapes.size(), edges.size());
         return new SharedBoardResponse(board.getId(), board.getTitle(), shapes, edges, snapshotJson,
                 board.getLayoutStyle().name());
+    }
+
+    /** 日志不打印完整分享 token，避免公开链接泄露到日志。 */
+    private String maskToken(String token) {
+        if (token == null || token.length() <= 6) {
+            return "***";
+        }
+        return token.substring(0, 6) + "***";
     }
 }

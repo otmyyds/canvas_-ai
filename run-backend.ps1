@@ -7,7 +7,7 @@ $envFile = Join-Path $root ".env"
 Set-Location $root
 
 # Promote User/Machine env vars into current process when Process is empty
-$aiKeys = @("GPT_API_KEY", "OPENAI_API_KEY", "GPT_BASE_URL", "AI_PROVIDER", "AI_MODEL_PLANNER", "AI_MODEL_EMBEDDING", "BAILIAN_API_TOKEN")
+$aiKeys = @("GPT_API_KEY", "OPENAI_API_KEY", "GPT_BASE_URL", "AI_MODEL_PLANNER", "BAILIAN_API_TOKEN")
 foreach ($key in $aiKeys) {
     $processValue = [Environment]::GetEnvironmentVariable($key, "Process")
     if (-not [string]::IsNullOrWhiteSpace($processValue)) {
@@ -43,10 +43,6 @@ if (Test-Path $envFile) {
     }
 }
 
-$provider = [Environment]::GetEnvironmentVariable("AI_PROVIDER", "Process")
-if ([string]::IsNullOrWhiteSpace($provider)) {
-    $provider = "spring-ai"
-}
 $baseUrl = [Environment]::GetEnvironmentVariable("GPT_BASE_URL", "Process")
 if ([string]::IsNullOrWhiteSpace($baseUrl)) {
     $baseUrl = "https://apinebula.ai"
@@ -60,6 +56,6 @@ if ([string]::IsNullOrWhiteSpace($apiKey)) {
 } else {
     $keyState = "set(len=$($apiKey.Length))"
 }
-Write-Host "AI config: provider=$provider baseUrl=$baseUrl apiKey=$keyState"
+Write-Host "AI config: baseUrl=$baseUrl apiKey=$keyState"
 
-mvn -f "backend\pom.xml" "-Dmaven.repo.local=$mavenRepo" spring-boot:run
+mvn -f "backend\pom.xml" "-Dmaven.repo.local=$mavenRepo" "-Dspring-boot.run.profiles=dev" spring-boot:run

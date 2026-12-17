@@ -45,6 +45,16 @@ class SecurityConfigTest {
     }
 
     @Test
+    @DisplayName("请求头兜底不能冒充用户")
+    void headerFallbackDoesNotAuthenticate() throws Exception {
+        mvc.perform(get("/api/security-probe")
+                        .header("X-User-Email", "admin@doccanvas.com")
+                        .header("X-User-Name", "attacker"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(401));
+    }
+
+    @Test
     @DisplayName("已认证请求可以正常进入控制器")
     void authenticatedPasses() throws Exception {
         mvc.perform(get("/api/security-probe").with(user("tester")))

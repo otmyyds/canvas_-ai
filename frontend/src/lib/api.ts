@@ -19,14 +19,9 @@ import type {
 export const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8080";
 
 // HTTP 头只能是 ISO-8859-1，中文名用 encodeURIComponent 后再传
-export const DEMO_USER_HEADERS = {
-  "X-User-Email": "demo@example.com",
-  "X-User-Name": encodeURIComponent("演示用户")
-};
-
 /**
  * 认证 token 存取（localStorage，key = "dc_token"）。
- * 有 token → 后续请求带 Authorization 头；无 token → 回退演示用户头。
+ * 有 token → 后续请求带 Authorization 头；无 token → 不发送演示身份头。
  */
 export const authToken = {
   get: () => (typeof window !== "undefined" ? window.localStorage.getItem("dc_token") : null),
@@ -112,14 +107,11 @@ export function clearAuthSession() {
 
 /**
  * 构建请求认证头。
- * 已登录 → Bearer <jwt>；未登录 → 演示用户头（X-User-Email，本地兼容）。
+ * 已登录 → Bearer <jwt>；未登录 → 不发送身份头，由后端返回 401 后跳转登录。
  */
 function authHeaders(): Record<string, string> {
   const token = authToken.get();
-  if (token) {
-    return { Authorization: `Bearer ${token}` };
-  }
-  return DEMO_USER_HEADERS;
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 /** 后端统一响应体：code 与 HTTP 状态码一致，data 是业务数据 */
