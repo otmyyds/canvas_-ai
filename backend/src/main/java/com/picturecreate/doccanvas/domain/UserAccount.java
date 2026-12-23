@@ -25,6 +25,10 @@ public class UserAccount extends BaseEntity {
     @Column(name = "password_hash")
     private String passwordHash;
 
+    /** 令牌版本：登出/改密/改邮箱时递增，旧 JWT（含 refresh）立即失效 */
+    @Column(name = "token_version", nullable = false)
+    private int tokenVersion;
+
     protected UserAccount() {
     }
 
@@ -55,5 +59,14 @@ public class UserAccount extends BaseEntity {
 
     public void setPasswordHash(String passwordHash) {
         this.passwordHash = passwordHash;
+    }
+
+    public int getTokenVersion() {
+        return tokenVersion;
+    }
+
+    /** 使该用户此前签发的全部访问/刷新令牌失效 */
+    public void bumpTokenVersion() {
+        this.tokenVersion++;
     }
 }

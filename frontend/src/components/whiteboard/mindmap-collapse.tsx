@@ -47,12 +47,13 @@ function childrenOf(edges: BoardEdge[]): Map<string, string[]> {
   return result;
 }
 
-/** 节点的全部后代数量，用于折叠角标显示隐藏了多少节点 */
+/** 节点的全部后代数量，用于折叠角标显示隐藏了多少节点；队列用下标推进避免 shift 的 O(n) 移动 */
 function descendantCount(children: Map<string, string[]>, rootId: string): number {
   const visited = new Set<string>([rootId]);
   const queue = [...(children.get(rootId) ?? [])];
-  while (queue.length > 0) {
-    const current = queue.shift() as string;
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++];
     if (visited.has(current)) {
       continue;
     }
@@ -79,14 +80,50 @@ export function MindmapCollapse({ editor, shapes, edges, busy, onToggle }: Mindm
   const [tick, setTick] = useState(0);
 
   const children = useMemo(() => childrenOf(edges), [edges]);
+  // 每个节点第一个父节点，替代原先在 edges 上逐节点 find，避免万节点时 O(N*E)
+  const parentOf = useMemo(() => {
+    const result = new Map<string, string>();
+    for (const edge of edges) {
+      if (!result.has(edge.toShapeId)) {
+        result.set(edge.toShapeId, edge.fromShapeId);
+      }
+    }
+    return result;
+  }, [edges]);
+  const shapeById = useMemo(() => new Map(shapes.map((shape) => [shape.id, shape])), [shapes]);
+  // 折叠角标数量只在结构/折叠状态变化时计算，不随相机平移重复计算
+  const descendantCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const node of shapes) {
+      if (node.collapsed) {
+        counts.set(node.id, descendantCount(children, node.id));
+      }
+    }
+    return counts;
+  }, [children, shapes]);
 
-  // 相机平移/缩放与节点移动后重新计算按钮位置
+  // 相机平移/缩放与节点移动后重新计算按钮位置：用 rAF 合并同一帧内的多次 store 事件
   useEffect(() => {
     if (!editor) {
       return;
     }
-    const unlisten = editor.store.listen(() => setTick((value) => value + 1), { scope: "all" });
-    return () => unlisten();
+    let frame = 0;
+    const schedule = () => {
+      if (frame) {
+        return;
+      }
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        setTick((value) => value + 1);
+      });
+    };
+    const unlisten = editor.store.listen(schedule, { scope: "all" });
+    return () => {
+      unlisten();
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+      }
+    };
   }, [editor]);
 
   const handles = useMemo<HandleLayout[]>(() => {
@@ -101,12 +138,21 @@ export function MindmapCollapse({ editor, shapes, edges, busy, onToggle }: Mindm
     const scale = Math.min(MAX_HANDLE_SCALE, Math.max(MIN_HANDLE_SCALE, zoom));
     const gap = HANDLE_GAP * scale;
     const layouts: HandleLayout[] = [];
-    for (const node of shapes) {
-      const nodeChildren = children.get(node.id) ?? [];
+    // 只遍历当前已挂载（视口裁剪后）的图形，避免相机事件扫描万级节点
+    for (const mounted of editor.getCurrentPageShapes()) {
+      if (mounted.type !== "geo" && mounted.type !== "mindmap-node") {
+        continue;
+      }
+      const id = String(mounted.id).replace(/^shape:/, "");
+      const node = shapeById.get(id);
+      if (!node) {
+        continue;
+      }
+      const nodeChildren = children.get(id) ?? [];
       if (nodeChildren.length === 0) {
         continue;
       }
-      const bounds = editor.getShapePageBounds(createShapeId(node.id));
+      const bounds = editor.getShapePageBounds(createShapeId(id));
       if (!bounds) {
         continue;
       }
@@ -120,10 +166,8 @@ export function MindmapCollapse({ editor, shapes, edges, busy, onToggle }: Mindm
         const averageX = childBounds.reduce((sum, box) => sum + box.center.x, 0) / childBounds.length;
         toRight = averageX >= bounds.center.x;
       } else {
-        const parentEdge = edges.find((edge) => edge.toShapeId === node.id);
-        const parentBounds = parentEdge
-          ? editor.getShapePageBounds(createShapeId(parentEdge.fromShapeId))
-          : undefined;
+        const parentId = parentOf.get(id);
+        const parentBounds = parentId ? editor.getShapePageBounds(createShapeId(parentId)) : undefined;
         toRight = !parentBounds || bounds.center.x >= parentBounds.center.x;
       }
       const edgePoint = editor.pageToScreen({
@@ -134,7 +178,7 @@ export function MindmapCollapse({ editor, shapes, edges, busy, onToggle }: Mindm
       const screenTopLeft = editor.pageToScreen({ x: bounds.minX, y: bounds.minY });
       const screenBottomRight = editor.pageToScreen({ x: bounds.maxX, y: bounds.maxY });
       layouts.push({
-        id: node.id,
+        id,
         left: screenX - rect.left,
         top: edgePoint.y - rect.top,
         collapsed: Boolean(node.collapsed),
@@ -148,7 +192,7 @@ export function MindmapCollapse({ editor, shapes, edges, busy, onToggle }: Mindm
       });
     }
     return layouts;
-  }, [editor, shapes, edges, children, tick]);
+  }, [editor, children, parentOf, shapeById, tick]);
 
   // 指针位置判定走最新一次渲染的布局，避免闭包拿到旧坐标
   const handlesRef = useRef(handles);
@@ -188,7 +232,7 @@ export function MindmapCollapse({ editor, shapes, edges, busy, onToggle }: Mindm
   return (
     <div className="pointer-events-none absolute inset-0 z-20">
       {visible.map((handle) => {
-        const count = handle.collapsed ? descendantCount(children, handle.id) : 0;
+        const count = handle.collapsed ? (descendantCounts.get(handle.id) ?? 0) : 0;
         return (
           <button
             key={handle.id}

@@ -61,6 +61,22 @@ public class UserAiUsageRepository {
                 """, userId, usageDate, modelCalls, totalTokens);
     }
 
+    /** 当日全站任务数合计（全站日预算熔断用） */
+    public long sumTasks(LocalDate usageDate) {
+        Long value = jdbcTemplate.queryForObject(
+                "select coalesce(sum(task_count), 0) from user_ai_usage_daily where usage_date = ?",
+                Long.class, usageDate);
+        return value == null ? 0L : value;
+    }
+
+    /** 当日全站 token 用量合计（全站日预算熔断用） */
+    public long sumTokens(LocalDate usageDate) {
+        Long value = jdbcTemplate.queryForObject(
+                "select coalesce(sum(total_tokens), 0) from user_ai_usage_daily where usage_date = ?",
+                Long.class, usageDate);
+        return value == null ? 0L : value;
+    }
+
     /** 当日用量行 */
     public record UsageRow(long taskCount, long modelCalls, long totalTokens) {
 

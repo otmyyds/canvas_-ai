@@ -7,7 +7,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 
 import org.slf4j.Logger;
@@ -84,6 +86,25 @@ public class LocalObjectStorageService implements ObjectStorageService {
         } catch (IOException exception) {
             log.warn("删除本地文件失败：key={} error={}", key, exception.getMessage());
         }
+    }
+
+    @Override
+    public List<StoredObjectSummary> list(String prefix) {
+        Path target = resolve(prefix);
+        if (!Files.exists(target)) {
+            return List.of();
+        }
+        List<StoredObjectSummary> result = new ArrayList<>();
+        try (var paths = Files.walk(target)) {
+            for (Path path : paths.filter(Files::isRegularFile).toList()) {
+                String key = root.relativize(path).toString().replace('\\', '/');
+                Instant lastModified = Files.getLastModifiedTime(path).toInstant();
+                result.add(new StoredObjectSummary(key, lastModified));
+            }
+        } catch (IOException exception) {
+            log.warn("遍历本地文件前缀失败：prefix={} error={}", prefix, exception.getMessage());
+        }
+        return result;
     }
 
     @Override

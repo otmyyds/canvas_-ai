@@ -25,15 +25,17 @@ public class MetaController {
     private boolean imageUploadEnabled;
     @Value("${app.features.share-enabled:true}")
     private boolean shareEnabled;
-    @Value("${app.features.registration-enabled:true}")
+    @Value("${app.features.registration-enabled:false}")
     private boolean registrationEnabled;
     @Value("${app.features.setup-enabled:false}")
     private boolean setupEnabled;
+    @Value("${app.export.project-max-images:10}")
+    private int projectMaxImages;
 
     @GetMapping
     public Result<MetaResponse> meta() {
         return Result.success(new MetaResponse(version, aiEnabled, sourceUploadEnabled, imageUploadEnabled,
-                shareEnabled, registrationEnabled, setupEnabled));
+                shareEnabled, registrationEnabled, setupEnabled, projectMaxImages));
     }
 
     public record MetaResponse(
@@ -43,6 +45,7 @@ public class MetaController {
             boolean imageUploadEnabled,
             boolean shareEnabled,
             boolean registrationEnabled,
-            boolean setupEnabled) {
+            boolean setupEnabled,
+            int projectMaxImages) {
     }
 }

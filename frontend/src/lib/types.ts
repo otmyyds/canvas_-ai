@@ -17,6 +17,8 @@ export type MetaFeatures = {
   shareEnabled: boolean;
   registrationEnabled: boolean;
   setupEnabled: boolean;
+  /** 项目 JSON 导出/导入允许的最大图片元素数量 */
+  projectMaxImages: number;
 };
 
 export type Board = {
@@ -31,6 +33,8 @@ export type Board = {
   coverVersion: number;
   /** 当前画布是否真的有封面；删封面后 coverVersion 仍会递增，只能用这个字段判断 */
   hasCover: boolean;
+  /** 画布内容 revision */
+  revision?: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -79,22 +83,98 @@ export type BoardShape = {
   collapsed?: boolean;
 };
 
-/** 新建节点的增量结果：created 是新建节点，changedShapes/changedEdges 是需要合并的差量 */
-export type ShapeMutationDelta = {
-  created: BoardShape;
-  changedShapes: BoardShape[];
-  changedEdges: BoardEdge[];
+
+/** 画布自由元素（tldraw shape record） */
+export type BoardCanvasElement = {
+  elementId: string;
+  elementType: string;
+  recordJson: string;
+  x?: number | null;
+  y?: number | null;
+  width?: number | null;
+  height?: number | null;
+  assetId?: string | null;
+  /** 服务端逐元素版本号：读取响应返回，保存时对已存在元素必须回传；新元素不传 */
+  version?: number;
 };
 
-/** 分享画布的只读数据（标题 + 图形节点 + 连线 + 快照 + 布局风格） */
+/** 画布自由元素绑定（tldraw binding record） */
+export type BoardCanvasBinding = {
+  bindingId: string;
+  bindingType: string;
+  recordJson: string;
+};
+
+/** 画布规范化读取结果 */
+export type BoardCanvasResponse = {
+  revision: number;
+  shapes: BoardShape[];
+  edges: BoardEdge[];
+  elements: BoardCanvasElement[];
+  bindings: BoardCanvasBinding[];
+};
+
+/** 保存自由元素时的请求体：必须携带当前画布 revision 与已有元素版本号 */
+export type BoardCanvasSaveRequest = {
+  expectedRevision: number;
+  elements: BoardCanvasElement[];
+  bindings: BoardCanvasBinding[];
+};
+
+/** 画布自由元素保存响应：最新 revision + 服务端元素版本号（含新插入元素） */
+export type CanvasRevisionResponse = {
+  revision: number;
+  elementVersions: { elementId: string; version: number }[];
+};
+
+/** 手动编辑画布结构的统一增量响应 */
+export type BoardMutationResponse = {
+  revision: number;
+  changedShapes: BoardShape[];
+  changedEdges: BoardEdge[];
+  removedShapeIds: string[];
+  removedEdgeIds: string[];
+};
+
+/** 手动修改的统一增量内容：合并变更元素并删除指定 id */
+export type BoardMutationDelta = {
+  changedShapes: BoardShape[];
+  changedEdges: BoardEdge[];
+  /** 本次修改后的画布 revision */
+  revision?: number;
+  removedShapeIds?: string[];
+  removedEdgeIds?: string[];
+};
+
+/** 新建节点的增量结果：created 是新建节点，其余字段与统一增量一致 */
+export type ShapeMutationDelta = BoardMutationDelta & {
+  created: BoardShape;
+};
+
+/** 切换布局风格的响应：最新画布 + revision + 重排后的变更节点 */
+export type BoardLayoutUpdateResponse = {
+  board: Board;
+  revision: number;
+  changedShapes: BoardShape[];
+};
+
+/** 分享画布的只读数据（标题 + 图形节点 + 连线 + 快照 + 布局风格；不下发 boardId） */
 export type SharedBoard = {
-  boardId: string;
   title: string;
   shapes: BoardShape[];
   edges: BoardEdge[];
-  snapshotJson: string | null;
   /** 决定只读页用逻辑图 fork 样式还是普通 geo 样式渲染 */
   layoutStyle: BoardLayoutStyle;
+  elements: BoardCanvasElement[];
+  bindings: BoardCanvasBinding[];
+  assets: SharedAsset[];
+};
+
+export type SharedAsset = {
+  id: string;
+  mimeType: string;
+  width: number | null;
+  height: number | null;
 };
 
 /** AI 生成图片资产（存 assets 表） */
@@ -187,6 +267,10 @@ export type SourceFile = {
   size: number;
   textExcerpt?: string;
   parseStatus: "PENDING" | "PARSING" | "READY" | "FAILED";
+  /** 向量化状态：决定资料是否可被 AI 检索 */
+  vectorStatus?: "PENDING" | "VECTORIZING" | "READY" | "FAILED";
+  /** 最近一次向量化失败原因 */
+  vectorError?: string | null;
   createdAt: string;
 };
 
@@ -246,4 +330,20 @@ export type TaskEvent = {
   seq?: number;
   error?: string;
   emittedAt: string;
+};
+
+/** 画布相机（tldraw camera） */
+export type ProjectCamera = {
+  x: number;
+  y: number;
+  z: number;
+};
+
+/** 项目文件导入响应 */
+export type ProjectImportResponse = {
+  boardId: string;
+  revision: number;
+  title: string;
+  camera: ProjectCamera | null;
+  layoutStyle: BoardLayoutStyle;
 };

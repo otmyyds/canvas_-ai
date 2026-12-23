@@ -18,10 +18,13 @@ import org.springframework.web.bind.annotation.RestController;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.picturecreate.doccanvas.api.ShapeController.ShapeResponse;
 import com.picturecreate.doccanvas.api.dto.BoardDtos.BoardLayoutRequest;
+import com.picturecreate.doccanvas.api.dto.BoardDtos.BoardLayoutUpdateResponse;
 import com.picturecreate.doccanvas.api.dto.BoardDtos.BoardPageResponse;
 import com.picturecreate.doccanvas.api.dto.BoardDtos.BoardRequest;
 import com.picturecreate.doccanvas.api.dto.BoardDtos.BoardResponse;
+import com.picturecreate.doccanvas.api.dto.BoardMutationDtos.BoardMutationResponse;
 import com.picturecreate.doccanvas.common.Result;
 import com.picturecreate.doccanvas.config.AppProperties;
 import com.picturecreate.doccanvas.domain.Board;
@@ -108,20 +111,27 @@ public class BoardController {
 
     /** 切换思维导图排布风格（树形图 / 逻辑图），并立即按新风格重排画布 */
     @PatchMapping("/{boardId}/layout")
-    public Result<BoardResponse> updateLayout(@PathVariable UUID boardId, @RequestBody BoardLayoutRequest body,
-            HttpServletRequest request) {
+    public Result<BoardLayoutUpdateResponse> updateLayout(@PathVariable UUID boardId,
+            @RequestBody BoardLayoutRequest body, HttpServletRequest request) {
         CurrentUser user = currentUserService.resolve(request);
-        log.info("切换画布布局：boardId={} style={}", boardId, body.layoutStyle());
-        return Result.success(toResponse(boardLayoutService.updateLayoutStyle(boardId, user, body.layoutStyle())));
+        log.info("切换画布布局：boardId={} style={} expectedRevision={}", boardId, body.layoutStyle(),
+                body.expectedRevision());
+        var result = boardLayoutService.updateLayoutStyle(boardId, user, body.expectedRevision(),
+                body.layoutStyle());
+        return Result.success(new BoardLayoutUpdateResponse(toResponse(result.board()), result.revision(),
+                result.changedShapes().stream().map(ShapeResponse::from).toList()));
     }
 
     /** 整理画布：按连通分量把整张画布重新布局 */
     @PostMapping("/{boardId}/layout/apply")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void applyLayout(@PathVariable UUID boardId, HttpServletRequest request) {
+    public Result<BoardMutationResponse> applyLayout(@PathVariable UUID boardId,
+            @RequestParam(required = false) Long expectedRevision, HttpServletRequest request) {
         CurrentUser user = currentUserService.resolve(request);
-        log.info("整理画布：boardId={}", boardId);
-        boardLayoutService.applyLayout(boardId, user);
+        log.info("整理画布：boardId={} expectedRevision={}", boardId, expectedRevision);
+        var result = boardLayoutService.applyLayout(boardId, user, expectedRevision);
+        return Result.success(new BoardMutationResponse(result.revision(),
+                result.changedShapes().stream().map(ShapeResponse::from).toList(),
+                List.of(), List.of(), List.of()));
     }
 
     /**

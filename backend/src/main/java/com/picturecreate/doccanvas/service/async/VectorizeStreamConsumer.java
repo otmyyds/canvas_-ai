@@ -101,7 +101,7 @@ public class VectorizeStreamConsumer extends AbstractStreamConsumer<UUID> {
 
     @Override
     protected void markFailed(UUID sourceFileId, String error) {
-        log.error("向量化失败（已重试）：sourceFileId={}, error={}", sourceFileId, error);
+        chunkService.markFailed(sourceFileId, error);
     }
 
     @Override

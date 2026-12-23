@@ -40,7 +40,7 @@ fi
 export MIGRATE_PG_URL MIGRATE_PG_USER MIGRATE_PG_PASSWORD MIGRATE_FORCE="$FORCE"
 
 echo "开始迁移。目标目录：$DATA"
-echo "注意：本次只迁移用户、画布、节点、连线和快照；图片文件和封面不会迁移。"
+echo "注意：本次只迁移用户、画布、节点、连线、自由元素和绑定；图片文件和封面不会迁移。"
 "$JAVA" -Xms256m -Xmx640m -Djava.awt.headless=true -Dfile.encoding=UTF-8 \
   -jar "$JAR" --spring.profiles.active=lite --server.port=0
 

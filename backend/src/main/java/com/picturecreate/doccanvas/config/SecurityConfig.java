@@ -19,6 +19,9 @@ import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import com.picturecreate.doccanvas.common.JwtAuthenticationFilter;
 import com.picturecreate.doccanvas.common.JwtService;
+import com.picturecreate.doccanvas.common.RateLimitFilter;
+import com.picturecreate.doccanvas.common.RateLimiter;
+import com.picturecreate.doccanvas.repository.UserAccountRepository;
 
 import jakarta.servlet.http.HttpServletResponse;
 
@@ -31,8 +34,15 @@ public class SecurityConfig {
     }
 
     @Bean
-    JwtAuthenticationFilter jwtAuthenticationFilter(JwtService jwtService) {
-        return new JwtAuthenticationFilter(jwtService);
+    JwtAuthenticationFilter jwtAuthenticationFilter(JwtService jwtService,
+            UserAccountRepository userAccountRepository) {
+        return new JwtAuthenticationFilter(jwtService, userAccountRepository);
+    }
+
+    /** 接口入口限流过滤器：作为 Servlet Filter 自动注册，排在 Spring Security 之前 */
+    @Bean
+    RateLimitFilter rateLimitFilter() {
+        return new RateLimitFilter(new RateLimiter());
     }
 
     @Bean

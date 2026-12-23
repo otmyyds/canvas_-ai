@@ -48,8 +48,8 @@ public final class BudgetedToolCallback implements ToolCallback {
         try {
             String output = invocation.call();
             long latencyMs = (System.nanoTime() - start) / 1_000_000;
-            // 工具输入输出完整打印：模型下一轮看到的就是这份内容，排查时缺一不可
-            log.info("""
+            // 工具输入输出含用户资料与画布内容，默认只写 DEBUG
+            log.debug("""
                     ===== 工具调用 =====
                     工具: {} | 耗时: {}ms
                     ----- 输入 -----
@@ -60,8 +60,8 @@ public final class BudgetedToolCallback implements ToolCallback {
             notifyListener(toolName, input, output, start, null);
             return output;
         } catch (RuntimeException exception) {
-            log.warn("工具调用失败：{} 耗时={}ms 输入={} 原因={}", toolName,
-                    (System.nanoTime() - start) / 1_000_000, input, exception.getMessage());
+            log.warn("工具调用失败：{} 耗时={}ms 原因={}", toolName,
+                    (System.nanoTime() - start) / 1_000_000, exception.getMessage());
             notifyListener(toolName, input, null, start, exception.getMessage());
             throw exception;
         }

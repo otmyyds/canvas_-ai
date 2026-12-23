@@ -93,6 +93,14 @@ function collectForkNodeIds(
   return result;
 }
 
+/** 视口范围（页面坐标）：结构化节点只同步与该范围相交的部分 */
+export type GraphViewport = {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+};
+
 export type SyncGraphOptions = {
   /** 回写基线：同步后把实际状态写进去，避免监听器把这些后端值当成用户编辑再回写一次 */
   baseline?: Map<string, string>;
@@ -101,6 +109,8 @@ export type SyncGraphOptions = {
   /** 增量同步使用的完整拓扑，用于计算折叠隐藏和 fork 类型；不传时使用传入的 shapes/edges */
   contextShapes?: BoardShape[];
   contextEdges?: BoardEdge[];
+  /** 只渲染与该视口相交的结构化节点，以及两端都在渲染集合内的连线 */
+  viewport?: GraphViewport;
 };
 
 type NodeType = "geo" | "mindmap-node";
@@ -177,12 +187,13 @@ function visualFingerprint(node: BoardShape): string {
 /**
  * 强制删除图形：结构连线是锁定元素，普通 deleteShapes 会跳过它们，
  * 类型转换、清空画布、孤儿清理都必须走这里。
+ * 同时忽略撤销历史：这些删除都由服务端结构驱动，撤销恢复出来会变成幽灵节点。
  */
 export function deleteShapesForced(editor: TldrawEditor, shapeIds: TLShapeId[]): void {
   if (shapeIds.length === 0) {
     return;
   }
-  editor.run(() => editor.deleteShapes(shapeIds), { ignoreShapeLock: true });
+  editor.run(() => editor.deleteShapes(shapeIds), { ignoreShapeLock: true, history: "ignore" });
 }
 
 /** 结构连线统一锁定：旧快照里的未锁连线在同步时补齐，用户只能拖节点不能拖连线 */
@@ -192,6 +203,14 @@ function ensureEdgeLocked(editor: TldrawEditor, shape: TLShape): boolean {
   }
   editor.updateShape({ id: shape.id, type: shape.type, isLocked: true } as TLShapePartial);
   return true;
+}
+
+/** 节点是否与视口相交（包围盒相交，含边界） */
+function shapeIntersectsViewport(node: BoardShape, viewport: GraphViewport): boolean {
+  return node.x + node.width >= viewport.minX
+    && node.x <= viewport.maxX
+    && node.y + node.height >= viewport.minY
+    && node.y <= viewport.maxY;
 }
 
 type PendingNode = { node: BoardShape; type: NodeType };
@@ -216,8 +235,9 @@ export function hiddenShapeIds(shapes: BoardShape[], edges: BoardEdge[]): Set<st
   for (const root of roots) {
     const visited = new Set<string>([root]);
     const queue = [...(childrenOf.get(root) ?? [])];
-    while (queue.length > 0) {
-      const current = queue.shift() as string;
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++];
       if (visited.has(current)) {
         continue;
       }
@@ -291,16 +311,12 @@ async function runSyncGraphVisuals(
   layoutStyle: BoardLayoutStyle,
   options: SyncGraphOptions
 ): Promise<number> {
-  const { baseline, updateExisting = true } = options;
+  const { baseline, updateExisting = true, viewport } = options;
   // 增量同步时上下文来自本地完整状态；全量同步时上下文就是本次传入的数组
   const contextShapes = options.contextShapes ?? shapes;
   const contextEdges = options.contextEdges ?? edges;
   // 折叠节点的后代不渲染：先按结构算出隐藏集合，再过滤节点与连线
   const hidden = hiddenShapeIds(contextShapes, contextEdges);
-  if (hidden.size > 0) {
-    shapes = shapes.filter((node) => !hidden.has(node.id));
-    edges = edges.filter((edge) => !hidden.has(edge.fromShapeId) && !hidden.has(edge.toShapeId));
-  }
   const visibleContextShapes = hidden.size > 0
     ? contextShapes.filter((node) => !hidden.has(node.id))
     : contextShapes;
@@ -309,12 +325,81 @@ async function runSyncGraphVisuals(
     : contextEdges;
   const forkIds = collectForkNodeIds(visibleContextShapes, visibleContextEdges, layoutStyle);
   const editingShapeId = editor.getEditingShapeId();
+
+  // 视口裁剪：完整 context 继续参与折叠/fork 判断，但只把视口内节点同步进 tldraw。
+  // 视口内节点的连线只要有一端在视口内就保留，并把视口外端点节点一并挂载：
+  // tldraw 连线依赖两端节点的绑定，只挂载视口内节点会导致连线跨出视口就消失。
+  const viewportNodeIds = new Set<string>();
+  const visibleNodeById = new Map<string, BoardShape>();
+  for (const node of visibleContextShapes) {
+    visibleNodeById.set(node.id, node);
+    if (!viewport || shapeIntersectsViewport(node, viewport)) {
+      viewportNodeIds.add(node.id);
+    }
+  }
+  const renderableNodeIds = new Set<string>(viewportNodeIds);
+  const renderableEdgeIds = new Set<string>();
+  for (const edge of visibleContextEdges) {
+    const fromInViewport = viewportNodeIds.has(edge.fromShapeId);
+    const toInViewport = viewportNodeIds.has(edge.toShapeId);
+    if (!viewport) {
+      if (fromInViewport && toInViewport) {
+        renderableEdgeIds.add(edge.id);
+      }
+      continue;
+    }
+    if (fromInViewport || toInViewport) {
+      renderableEdgeIds.add(edge.id);
+      renderableNodeIds.add(edge.fromShapeId);
+      renderableNodeIds.add(edge.toShapeId);
+    }
+  }
+
+  // 移出视口或被折叠隐藏的结构化记录要主动从 tldraw store 删除，否则会常驻 DOM
+  const contextShapeIds = new Set(contextShapes.map((node) => node.id));
+  const contextEdgeIds = new Set(contextEdges.map((edge) => edge.id));
+  const viewportRemovedIds: TLShapeId[] = [];
+  for (const shape of editor.getCurrentPageShapes()) {
+    if (shape.id === editingShapeId) {
+      continue;
+    }
+    const rawId = String(shape.id).replace(/^shape:/, "");
+    if (contextShapeIds.has(rawId) && !renderableNodeIds.has(rawId)) {
+      viewportRemovedIds.push(shape.id);
+    } else if (contextEdgeIds.has(rawId) && !renderableEdgeIds.has(rawId)) {
+      viewportRemovedIds.push(shape.id);
+    }
+  }
+  if (viewportRemovedIds.length > 0) {
+    deleteShapesForced(editor, viewportRemovedIds);
+  }
+
+  shapes = shapes.filter((node) => !hidden.has(node.id) && renderableNodeIds.has(node.id));
+  edges = edges.filter((edge) => !hidden.has(edge.fromShapeId) && !hidden.has(edge.toShapeId)
+    && renderableEdgeIds.has(edge.id));
+
+  // 增量同步时，视口外端点节点会因连线被纳入 renderableNodeIds：
+  // 若它尚未挂载且不在本次 changedShapes 里，需要从完整 context 补出，否则连线绑定缺目标。
+  if (options.contextShapes) {
+    const includedIds = new Set(shapes.map((node) => node.id));
+    for (const nodeId of renderableNodeIds) {
+      if (includedIds.has(nodeId) || editor.getShape(createShapeId(nodeId))) {
+        continue;
+      }
+      const node = visibleNodeById.get(nodeId);
+      if (node) {
+        shapes.push(node);
+        includedIds.add(nodeId);
+      }
+    }
+  }
+
   // 增量同步也要为上下文中的全部节点建好 id 映射，否则关联连线的另一端不在 changedShapes 时会丢端点
   const shapeIdByNode = new Map<string, ShapeId>();
   for (const node of visibleContextShapes) {
     shapeIdByNode.set(node.id, createShapeId(node.id));
   }
-  const nodeIds = new Set(visibleContextShapes.map((node) => node.id));
+  const nodeIds = renderableNodeIds;
   // 增量同步要连带更新与脏节点相连的连线几何；全量同步时 edges 本身就是完整列表
   const dirtyShapeIds = new Set(shapes.map((node) => node.id));
   const edgeById = new Map<string, BoardEdge>();
@@ -323,13 +408,19 @@ async function runSyncGraphVisuals(
   }
   if (options.contextEdges) {
     for (const edge of contextEdges) {
-      if (dirtyShapeIds.has(edge.fromShapeId) || dirtyShapeIds.has(edge.toShapeId)) {
+      if (edgeById.has(edge.id)) {
+        continue;
+      }
+      if (!hidden.has(edge.fromShapeId) && !hidden.has(edge.toShapeId)
+          && renderableEdgeIds.has(edge.id)
+          && (dirtyShapeIds.has(edge.fromShapeId) || dirtyShapeIds.has(edge.toShapeId))) {
         edgeById.set(edge.id, edge);
       }
     }
   }
   const processEdges = [...edgeById.values()].filter(
     (edge) => !hidden.has(edge.fromShapeId) && !hidden.has(edge.toShapeId)
+      && renderableEdgeIds.has(edge.id)
   );
   let changed = 0;
 

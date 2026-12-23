@@ -61,15 +61,23 @@ function mindmapComponents(shapes: BoardShape[], edges: BoardEdge[]): Set<string
 
 export type AdoptionContext = { shapes: BoardShape[]; edges: BoardEdge[] };
 
+export type AdoptionOutcome = {
+  nodes: { localId: string; shape: BoardShape }[];
+  edges: BoardEdge[];
+  revision: number;
+  count: number;
+};
+
 /**
- * 扫描并纳管自由图形。返回纳管节点数；没有可纳管内容时不发请求。
- * 调用方负责在结束后重新拉取画布数据。
+ * 扫描并纳管自由图形。返回纳管结果；没有可纳管内容时返回 null 且不发请求。
+ * 后端会同步删除被纳管自由元素对应的规范化记录，调用方再把返回节点/连线合并进本地状态。
  */
 export async function adoptFreeStructures(
   editor: TldrawEditor,
   boardId: string,
-  context: AdoptionContext
-): Promise<number> {
+  context: AdoptionContext,
+  expectedRevision: number
+): Promise<AdoptionOutcome | null> {
   const backendShapeIds = new Set(context.shapes.map((shape) => shape.id));
   const backendShapeById = new Map(context.shapes.map((shape) => [shape.id, shape]));
   const backendEdgeIds = new Set(context.edges.map((edge) => edge.id));
@@ -87,7 +95,7 @@ export async function adoptFreeStructures(
     freeNodes.set(String(shape.id), shape as TLGeoShape);
   }
   if (freeNodes.size === 0) {
-    return 0;
+    return null;
   }
 
   type FreeArrow = { shapeId: TLShapeId; from: string; to: string; fromFree: boolean; toFree: boolean };
@@ -191,9 +199,14 @@ export async function adoptFreeStructures(
     };
   });
 
-  await api.adoptStructure(boardId, {
+  const response = await api.adoptStructure(boardId, {
     nodes,
-    edges: freeArrows.map((arrow) => ({ fromLocalId: arrow.from, toLocalId: arrow.to }))
+    edges: freeArrows.map((arrow) => ({
+      localId: String(arrow.shapeId),
+      fromLocalId: arrow.from,
+      toLocalId: arrow.to
+    })),
+    expectedRevision
   });
 
   // 本地自由图形与箭头删除后，后续同步按后端结构渲染
@@ -201,5 +214,5 @@ export async function adoptFreeStructures(
     ...([...freeNodes.keys()] as TLShapeId[]),
     ...freeArrows.map((arrow) => arrow.shapeId)
   ]);
-  return nodes.length;
+  return { ...response, count: nodes.length };
 }

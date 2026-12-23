@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Loader2, Lock, Mail, Shapes, User } from "lucide-react";
 import { api, saveAuthSession } from "@/lib/api";
@@ -22,6 +22,11 @@ export default function SetupPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
 
+  // 清理旧版本遗留在本机的明文密码
+  useEffect(() => {
+    window.localStorage.removeItem("dc_lite_admin_password");
+  }, []);
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     setSubmitting(true);
@@ -32,10 +37,10 @@ export default function SetupPage() {
         displayName: displayName || email.split("@")[0],
         password
       });
-      // 本地轻量版登录页默认填入刚创建的管理员；密码只保存在本机浏览器
+      // 本地轻量版登录页默认填入刚创建的管理员邮箱；密码不落盘，只保存在记忆里
       if (typeof window !== "undefined") {
         window.localStorage.setItem("dc_lite_admin_email", email);
-        window.localStorage.setItem("dc_lite_admin_password", password);
+        window.localStorage.removeItem("dc_lite_admin_password");
       }
       saveAuthSession(result);
       router.replace("/app");

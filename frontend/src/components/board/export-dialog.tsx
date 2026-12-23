@@ -5,22 +5,33 @@ import { Download, Loader2 } from "lucide-react";
 import { Button, GhostButton } from "@/components/ui";
 import { Dialog } from "@/components/dialog";
 
-export type ExportFormat = "png" | "svg" | "markdown";
+export type ExportFormat = "png" | "svg" | "markdown" | "project";
 export type ExportScope = "all" | "selection";
 
 type ExportDialogProps = {
   open: boolean;
   hasSelection: boolean;
   exporting: boolean;
+  /** 当前画布图片元素数量（项目 JSON 上限判断） */
+  projectImageCount: number;
+  /** 项目 JSON 允许的最大图片元素数量（来自 /api/meta） */
+  projectMaxImages: number;
   onClose: () => void;
   onExport: (options: { format: ExportFormat; scope: ExportScope; transparent: boolean }) => void | Promise<void>;
 };
 
 /**
- * 统一视觉导出弹窗：PNG/SVG/Markdown 共用一套范围选项。
- * 项目 JSON 导入导出会在后续阶段单独加入，不复用这里的视觉导出逻辑。
+ * 统一导出弹窗：PNG/SVG/Markdown 是视觉/大纲导出；项目 JSON 是可还原的完整项目文件。
  */
-export function ExportDialog({ open, hasSelection, exporting, onClose, onExport }: ExportDialogProps) {
+export function ExportDialog({
+  open,
+  hasSelection,
+  exporting,
+  projectImageCount,
+  projectMaxImages,
+  onClose,
+  onExport
+}: ExportDialogProps) {
   const [format, setFormat] = useState<ExportFormat>("png");
   const [scope, setScope] = useState<ExportScope>("all");
   const [transparent, setTransparent] = useState(false);
@@ -35,12 +46,14 @@ export function ExportDialog({ open, hasSelection, exporting, onClose, onExport 
   }, [open]);
 
   const isMarkdown = format === "markdown";
+  const isProject = format === "project";
+  const overImageLimit = isProject && projectImageCount > projectMaxImages;
 
   return (
     <Dialog
       open={open}
       title="导出画布"
-      description="PNG / SVG 导出当前视觉画面，Markdown 导出结构化节点的标题大纲。"
+      description="PNG / SVG 导出当前视觉画面，Markdown 导出标题大纲，项目 JSON 可还原可编辑画布。"
       closeDisabled={exporting}
       onClose={onClose}
       icon={
@@ -54,8 +67,12 @@ export function ExportDialog({ open, hasSelection, exporting, onClose, onExport 
             取消
           </GhostButton>
           <Button
-            onClick={() => onExport({ format, scope, transparent: isMarkdown ? false : transparent })}
-            disabled={exporting}
+            onClick={() => onExport({
+              format,
+              scope: isProject ? "all" : scope,
+              transparent: isProject || isMarkdown ? false : transparent
+            })}
+            disabled={exporting || overImageLimit}
           >
             {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
             导出
@@ -66,8 +83,8 @@ export function ExportDialog({ open, hasSelection, exporting, onClose, onExport 
       <div className="mt-4 space-y-4">
         <div>
           <p className="mb-1.5 text-xs font-medium text-ink/60">格式</p>
-          <div className="grid grid-cols-3 gap-1.5">
-            {(["png", "svg", "markdown"] as const).map((item) => (
+          <div className="grid grid-cols-2 gap-1.5">
+            {(["png", "svg", "markdown", "project"] as const).map((item) => (
               <button
                 key={item}
                 type="button"
@@ -78,12 +95,31 @@ export function ExportDialog({ open, hasSelection, exporting, onClose, onExport 
                     : "border-ink/10 text-ink/70 hover:border-accent/30 hover:bg-accent/5"
                 }`}
               >
-                {item === "markdown" ? "Markdown" : item.toUpperCase()}
+                {item === "markdown" ? "Markdown" : item === "project" ? "项目 JSON" : item.toUpperCase()}
               </button>
             ))}
           </div>
         </div>
 
+        {isProject ? (
+          <div className="space-y-2 rounded-lg border border-ink/10 bg-ink/[0.02] p-3 text-xs leading-5 text-ink/65">
+            <p>
+              导出 .doccanvas.json，包含结构化节点/连线、自由元素、图片、布局和相机，可用于导入还原可编辑画布。
+            </p>
+            <p>
+              当前图片元素 {projectImageCount} / 上限 {projectMaxImages} 个。导出前会先保存当前修改，
+              文件内容以点击导出时的画布版本为准。
+            </p>
+            {overImageLimit ? (
+              <p className="font-medium text-coral">
+                当前画布有 {projectImageCount} 个图片元素，超过项目 JSON 导出上限 {projectMaxImages} 个，图片数量超限，无法导出
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        {!isProject ? (
+        <>
         <div>
           <p className="mb-1.5 text-xs font-medium text-ink/60">范围</p>
           <div className="grid grid-cols-2 gap-1.5">
@@ -129,6 +165,8 @@ export function ExportDialog({ open, hasSelection, exporting, onClose, onExport 
             Markdown 只导出结构化节点；自由图形、连线样式和图片不会转成 Markdown。
           </p>
         )}
+        </>
+        ) : null}
       </div>
     </Dialog>
   );

@@ -8,6 +8,9 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
+
+import org.hibernate.annotations.DynamicUpdate;
 
 /**
  * AI 任务实体，对应 ai_tasks 表。
@@ -16,6 +19,7 @@ import jakarta.persistence.Table;
  */
 @Entity
 @Table(name = "ai_tasks")
+@DynamicUpdate
 public class AiTask extends BaseEntity {
 
     /** 所属画布 id */
@@ -96,6 +100,11 @@ public class AiTask extends BaseEntity {
     @Column(name = "finished_at")
     private Instant finishedAt;
 
+    /** 乐观锁版本：防止过期心跳/进度覆盖终态 */
+    @Version
+    @Column(nullable = false)
+    private long version;
+
     protected AiTask() {
     }
 
@@ -168,59 +177,28 @@ public class AiTask extends BaseEntity {
         return finishedAt;
     }
 
-    public void updateProgress(int progress, String currentStep) {
-        this.progress = Math.max(0, Math.min(progress, 100));
-        this.currentStep = currentStep;
-        heartbeat();
+    public String getLockedBy() {
+        return lockedBy;
     }
 
-    public void requestAbort() {
-        abortRequested = true;
-        if (status == AiTaskStatus.RUNNING || status == AiTaskStatus.QUEUED) {
-            status = AiTaskStatus.ABORTING;
-        }
+    public int getAttemptCount() {
+        return attemptCount;
+    }
+
+    public int getMaxAttempts() {
+        return maxAttempts;
+    }
+
+    public String getIdempotencyKey() {
+        return idempotencyKey;
+    }
+
+    public void assignIdempotencyKey(String idempotencyKey) {
+        this.idempotencyKey = idempotencyKey;
     }
 
     /**
-     * 成功：只允许 RUNNING → SUCCEEDED。
-     * worker 与回收器可能同时收尾，已经是终态时直接忽略，避免后到者覆盖先到者。
+     * 状态迁移统一改为 AiTaskRepository 的条件 UPDATE，避免旧对象 save 覆盖终态。
+     * 这里只保留只读 getter。
      */
-    public void markSucceeded(String resultJson) {
-        if (status != AiTaskStatus.RUNNING) {
-            return;
-        }
-        status = AiTaskStatus.SUCCEEDED;
-        progress = 100;
-        this.resultJson = resultJson;
-        finishedAt = Instant.now();
-        heartbeat();
-    }
-
-    /** 失败：允许 QUEUED/RUNNING/ABORTING → FAILED；终态保持不变 */
-    public void markFailed(String errorMessage) {
-        if (status != AiTaskStatus.QUEUED && status != AiTaskStatus.RUNNING
-                && status != AiTaskStatus.ABORTING) {
-            return;
-        }
-        status = AiTaskStatus.FAILED;
-        this.errorMessage = errorMessage;
-        finishedAt = Instant.now();
-        heartbeat();
-    }
-
-    /** 中断：允许 QUEUED/RUNNING/ABORTING → ABORTED；终态保持不变 */
-    public void markAborted() {
-        if (status != AiTaskStatus.QUEUED && status != AiTaskStatus.RUNNING
-                && status != AiTaskStatus.ABORTING) {
-            return;
-        }
-        status = AiTaskStatus.ABORTED;
-        finishedAt = Instant.now();
-        heartbeat();
-    }
-
-    public void heartbeat() {
-        lastHeartbeatAt = Instant.now();
-        lockExpiresAt = lastHeartbeatAt.plusSeconds(90);
-    }
 }

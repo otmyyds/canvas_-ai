@@ -26,6 +26,7 @@ public final class AgentExecutionContext {
     private final List<String> selectedShapeIds;
     private final TaskRuntime runtime;
     private final String sessionContext;
+    private final String idempotencyKey;
 
     private volatile boolean finished;
     private volatile String replyText;
@@ -38,6 +39,13 @@ public final class AgentExecutionContext {
     public AgentExecutionContext(UUID taskId, UUID boardId, CurrentUser user, UUID sessionId, UUID runId,
             AgentRole role, AiTaskType taskTypeHint, String prompt, List<String> selectedShapeIds,
             TaskRuntime runtime, String sessionContext) {
+        this(taskId, boardId, user, sessionId, runId, role, taskTypeHint, prompt, selectedShapeIds, runtime,
+                sessionContext, null);
+    }
+
+    public AgentExecutionContext(UUID taskId, UUID boardId, CurrentUser user, UUID sessionId, UUID runId,
+            AgentRole role, AiTaskType taskTypeHint, String prompt, List<String> selectedShapeIds,
+            TaskRuntime runtime, String sessionContext, String idempotencyKey) {
         this.taskId = taskId;
         this.boardId = boardId;
         this.user = user;
@@ -49,6 +57,7 @@ public final class AgentExecutionContext {
         this.selectedShapeIds = selectedShapeIds == null ? List.of() : List.copyOf(selectedShapeIds);
         this.runtime = runtime;
         this.sessionContext = sessionContext;
+        this.idempotencyKey = idempotencyKey;
     }
 
     public UUID taskId() {
@@ -94,6 +103,11 @@ public final class AgentExecutionContext {
     /** 会话摘要与最近对话文本；分支 Worker 不读取会话，值为 null */
     public String sessionContext() {
         return sessionContext;
+    }
+
+    /** 客户端提交本次请求时携带的幂等键（仅预检创建计划时透传，其余上下文为空） */
+    public String idempotencyKey() {
+        return idempotencyKey;
     }
 
     public boolean finished() {

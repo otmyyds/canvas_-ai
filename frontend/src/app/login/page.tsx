@@ -29,7 +29,8 @@ function storedOrDefault(key: string, fallback: string) {
 function loginDefaults() {
   return {
     email: storedOrDefault("dc_lite_admin_email", DEFAULT_EMAIL),
-    password: storedOrDefault("dc_lite_admin_password", DEFAULT_PASSWORD)
+    // 密码只保留默认演示值，不再从 localStorage 读取明文密码
+    password: DEFAULT_PASSWORD
   };
 }
 
@@ -43,13 +44,22 @@ export default function LoginPage() {
   const [password, setPassword] = useState(DEFAULT_PASSWORD);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
   const [liteMode, setLiteMode] = useState(false);
 
   // 首次渲染后再读取本地管理员账号，避免 SSR 水合不一致
   useEffect(() => {
+    // 清理旧版本保存在 localStorage 的明文密码
+    window.localStorage.removeItem("dc_lite_admin_password");
     const defaults = loginDefaults();
     setEmail(defaults.email);
     setPassword(defaults.password);
+    // 邮箱/密码修改后被动登出时展示提示
+    const storedNotice = window.sessionStorage.getItem("dc_login_notice");
+    if (storedNotice) {
+      window.sessionStorage.removeItem("dc_login_notice");
+      setNotice(storedNotice);
+    }
   }, []);
 
   // 本地轻量版只有首次初始化，不开放注册；开发/完整版没有 setup 接口，仍显示注册
@@ -210,6 +220,11 @@ export default function LoginPage() {
           ) : null}
 
           <form onSubmit={submit} className="space-y-4">
+            {notice ? (
+              <p role="status" className="rounded-lg bg-accent/10 px-3 py-2 text-sm text-accent">
+                {notice}
+              </p>
+            ) : null}
             {mode === "register" ? (
               <div>
                 <Label htmlFor="displayName">昵称</Label>

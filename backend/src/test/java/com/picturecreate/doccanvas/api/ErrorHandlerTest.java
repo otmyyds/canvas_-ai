@@ -125,12 +125,22 @@ class ErrorHandlerTest {
     }
 
     @Test
-    @DisplayName("500 未预期异常")
+    @DisplayName("500 未预期异常返回固定文案，不泄漏异常原文")
     void generic() throws Exception {
         mvc.perform(get("/probe/generic"))
                 .andExpect(status().isInternalServerError())
                 .andExpect(jsonPath("$.code").value(500))
-                .andExpect(jsonPath("$.message").value("数据库连接失败"))
+                .andExpect(jsonPath("$.message").value("服务器内部错误，请稍后重试"))
+                .andExpect(jsonPath("$.data").value(nullValue()));
+    }
+
+    @Test
+    @DisplayName("429 限流异常透传业务提示")
+    void rateLimited() throws Exception {
+        mvc.perform(get("/probe/rate-limit"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.code").value(429))
+                .andExpect(jsonPath("$.message").value("请求过于频繁，请稍后再试"))
                 .andExpect(jsonPath("$.data").value(nullValue()));
     }
 
@@ -174,6 +184,11 @@ class ErrorHandlerTest {
         @GetMapping("/probe/generic")
         void generic() {
             throw new RuntimeException("数据库连接失败");
+        }
+
+        @GetMapping("/probe/rate-limit")
+        void rateLimited() {
+            throw new com.picturecreate.doccanvas.service.RateLimitException("请求过于频繁，请稍后再试");
         }
     }
 

@@ -73,7 +73,7 @@ public class AgentAssistService {
      * @return 直接回复文本或已创建的后台任务，以及本次使用的会话 id
      */
     public AssistOutcome assist(UUID boardId, CurrentUser user, String prompt, List<String> selectedShapeIds,
-            UUID sessionId) {
+            UUID sessionId, String idempotencyKey) {
         // 归属校验与会话归属校验都放在调用模型之前：非本人画布/会话直接 404，不消耗模型额度
         boardService.getOwned(boardId, user);
         // 预检也消耗模型 token，配额用尽时直接 429，避免靠对话绕过配额
@@ -96,7 +96,7 @@ public class AgentAssistService {
         sessionService.appendUser(session.getId(), prompt, runId);
         // 创建一个执行上下文
         AgentExecutionContext context = new AgentExecutionContext(null, boardId, user, session.getId(), runId,
-                AgentRole.SUPERVISOR, null, prompt, selectedShapeIds, runtime, null);
+                AgentRole.SUPERVISOR, null, prompt, selectedShapeIds, runtime, null, idempotencyKey);
         // 开始预检
         long startNanos = System.nanoTime();
         try {

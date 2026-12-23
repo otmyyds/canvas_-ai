@@ -6,7 +6,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import javax.imageio.ImageIO;
 
@@ -19,8 +21,16 @@ import org.springframework.web.multipart.MultipartFile;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.picturecreate.doccanvas.common.ImageDecoder;
 import com.picturecreate.doccanvas.domain.Asset;
+import com.picturecreate.doccanvas.domain.Board;
+import com.picturecreate.doccanvas.domain.BoardCanvasBinding;
+import com.picturecreate.doccanvas.domain.BoardCanvasElement;
 import com.picturecreate.doccanvas.repository.AssetRepository;
+import com.picturecreate.doccanvas.repository.BoardCanvasBindingRepository;
+import com.picturecreate.doccanvas.repository.BoardCanvasElementRepository;
 import com.picturecreate.doccanvas.storage.ObjectStorageService;
 import com.picturecreate.doccanvas.storage.ObjectStorageService.StoredObject;
 import com.picturecreate.doccanvas.storage.ObjectStorageService.StoredObjectContent;
@@ -35,15 +45,22 @@ public class AssetService {
 
     private final BoardService boardService;
     private final AssetRepository assetRepository;
+    private final BoardCanvasElementRepository elementRepository;
+    private final BoardCanvasBindingRepository bindingRepository;
     private final ObjectStorageService objectStorageService;
     private final BoardEditingGuard editingGuard;
+    private final ObjectMapper objectMapper;
 
     public AssetService(BoardService boardService, AssetRepository assetRepository,
-            ObjectStorageService objectStorageService, BoardEditingGuard editingGuard) {
+            BoardCanvasElementRepository elementRepository, BoardCanvasBindingRepository bindingRepository,
+            ObjectStorageService objectStorageService, BoardEditingGuard editingGuard, ObjectMapper objectMapper) {
         this.boardService = boardService;
         this.assetRepository = assetRepository;
+        this.elementRepository = elementRepository;
+        this.bindingRepository = bindingRepository;
         this.objectStorageService = objectStorageService;
         this.editingGuard = editingGuard;
+        this.objectMapper = objectMapper;
     }
 
     /**
@@ -98,19 +115,14 @@ public class AssetService {
             throw new IllegalArgumentException("读取图片失败", exception);
         }
         BufferedImage image;
+        int width;
+        int height;
         try {
-            image = ImageIO.read(new ByteArrayInputStream(source));
-        } catch (IOException exception) {
-            throw new IllegalArgumentException("图片格式无法识别", exception);
-        }
-        if (image == null) {
-            throw new IllegalArgumentException("图片格式无法识别");
-        }
-        int width = image.getWidth();
-        int height = image.getHeight();
-        if (width <= 0 || height <= 0 || width > 4096 || height > 4096
-                || (long) width * height > 20_000_000L) {
-            throw new IllegalArgumentException("图片尺寸过大，最大支持 4096x4096");
+            image = ImageDecoder.readBounded(source, 4096, 4096, 20_000_000L);
+            width = image.getWidth();
+            height = image.getHeight();
+        } catch (IllegalArgumentException exception) {
+            throw new IllegalArgumentException(exception.getMessage(), exception);
         }
 
         ByteArrayOutputStream encoded = new ByteArrayOutputStream();
@@ -158,9 +170,10 @@ public class AssetService {
         return objectStorageService.get(asset.getStorageKey());
     }
 
-    /** 删除资产：校验归属后删 assets 表记录，事务提交后再清 RustFS 对象 */
+    /** 删除资产：加锁校验归属后清理引用它的自由元素/绑定，事务提交后再清对象存储 */
     @Transactional
     public void delete(UUID boardId, UUID assetId, CurrentUser user) {
+        Board board = boardService.lockOwned(boardId, user.id());
         editingGuard.assertEditable(boardId);
         Asset asset = assetRepository.findByIdAndOwnerId(assetId, user.id())
                 .orElseThrow(() -> new NotFoundException("资产不存在"));
@@ -168,9 +181,45 @@ public class AssetService {
             throw new NotFoundException("资产不存在");
         }
         String storageKey = asset.getStorageKey();
+        // 资产被图片元素引用时联动删除元素及以其为端点的自由绑定，避免前端出现失效死图
+        List<BoardCanvasElement> elements = elementRepository.findByBoardIdOrderByCreatedAtAsc(boardId);
+        List<BoardCanvasElement> referencedElements = elements.stream()
+                .filter(element -> assetId.equals(element.getAssetId()))
+                .toList();
+        if (!referencedElements.isEmpty()) {
+            Set<String> removedElementIds = referencedElements.stream()
+                    .map(BoardCanvasElement::getElementId)
+                    .collect(Collectors.toSet());
+            elementRepository.deleteAll(referencedElements);
+            List<BoardCanvasBinding> bindings = bindingRepository.findByBoardIdOrderByCreatedAtAsc(boardId);
+            List<BoardCanvasBinding> referencedBindings = bindings.stream()
+                    .filter(binding -> referencesAny(binding, removedElementIds))
+                    .toList();
+            if (!referencedBindings.isEmpty()) {
+                bindingRepository.deleteAll(referencedBindings);
+            }
+            boardService.bumpRevision(board);
+            log.info("删除图片资产时清理引用元素：assetId={} boardId={} elements={} bindings={}", assetId, boardId,
+                    referencedElements.size(), referencedBindings.size());
+        }
         assetRepository.delete(asset);
         purgeObjects(List.of(storageKey));
         log.info("图片资产已删除：assetId={} boardId={} storageKey={}", assetId, boardId, storageKey);
+    }
+
+    private boolean referencesAny(BoardCanvasBinding binding, Set<String> elementIds) {
+        try {
+            JsonNode record = objectMapper.readTree(binding.getRecordJson());
+            if (record == null) {
+                return false;
+            }
+            String fromId = record.path("fromId").asText(null);
+            String toId = record.path("toId").asText(null);
+            return (fromId != null && elementIds.contains(fromId))
+                    || (toId != null && elementIds.contains(toId));
+        } catch (Exception exception) {
+            return false;
+        }
     }
 
     /** 删除画布下全部资产（清空画布用）：删 assets 表记录，事务提交后再清 RustFS 对象 */

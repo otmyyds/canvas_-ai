@@ -196,4 +196,27 @@ public class FileService {
         SourceFile file = getOwned(fileId, user);
         return objectStorageService.get(file.getStorageKey());
     }
+
+    /** 手动重建向量索引：重置状态并在事务提交后重新投递向量化消息 */
+    @Transactional
+    public SourceFile reindex(UUID boardId, UUID fileId, CurrentUser user) {
+        boardService.getOwned(boardId, user);
+        editingGuard.assertEditable(boardId);
+        SourceFile file = sourceFileRepository.findByIdAndOwnerId(fileId, user.id())
+                .filter(found -> found.getBoardId().equals(boardId))
+                .orElseThrow(() -> new NotFoundException("文件不存在"));
+        if (file.getTextExcerpt() == null || file.getTextExcerpt().isBlank()) {
+            throw new IllegalStateException("该资料没有可检索的文本内容");
+        }
+        file.markVectorPending();
+        sourceFileRepository.save(file);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                vectorizeStreamProducer.send(fileId);
+            }
+        });
+        log.info("资料重新向量化已排队：fileId={} boardId={}", fileId, boardId);
+        return file;
+    }
 }

@@ -3,6 +3,7 @@ package com.picturecreate.doccanvas.api;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -58,7 +59,6 @@ import com.picturecreate.doccanvas.domain.AiTaskType;
 import com.picturecreate.doccanvas.domain.Asset;
 import com.picturecreate.doccanvas.domain.Board;
 import com.picturecreate.doccanvas.domain.BoardEdge;
-import com.picturecreate.doccanvas.domain.BoardSnapshot;
 import com.picturecreate.doccanvas.domain.Shape;
 import com.picturecreate.doccanvas.domain.SourceFile;
 import com.picturecreate.doccanvas.repository.ShapeRepository;
@@ -67,19 +67,24 @@ import com.picturecreate.doccanvas.service.AssetService;
 import com.picturecreate.doccanvas.service.AuthService;
 import com.picturecreate.doccanvas.service.BoardEdgeService;
 import com.picturecreate.doccanvas.service.BoardLayoutService;
+import com.picturecreate.doccanvas.service.BoardLayoutService.LayoutStyleUpdateResult;
 import com.picturecreate.doccanvas.service.BoardService;
-import com.picturecreate.doccanvas.service.BoardSnapshotService;
 import com.picturecreate.doccanvas.service.CurrentUser;
 import com.picturecreate.doccanvas.service.CurrentUserService;
 import com.picturecreate.doccanvas.service.FileService;
 import com.picturecreate.doccanvas.service.QuotaService;
 import com.picturecreate.doccanvas.service.QuotaService.UsageSnapshot;
 import com.picturecreate.doccanvas.service.ShapeEditService;
+import com.picturecreate.doccanvas.service.ShapeEditService.FieldUpdateResult;
 import com.picturecreate.doccanvas.service.ShareService;
 import com.picturecreate.doccanvas.service.UserProfileService;
 import com.picturecreate.doccanvas.service.ai.BoardActionApplier;
 import com.picturecreate.doccanvas.service.ai.BoardActionApplier.AdoptedNode;
 import com.picturecreate.doccanvas.service.ai.BoardActionApplier.AdoptionResult;
+import com.picturecreate.doccanvas.service.ai.BoardActionApplier.CollapseResult;
+import com.picturecreate.doccanvas.service.ai.BoardActionApplier.DeleteResult;
+import com.picturecreate.doccanvas.service.ai.BoardActionApplier.LayoutResult;
+import com.picturecreate.doccanvas.service.ai.BoardActionApplier.ReorderResult;
 import com.picturecreate.doccanvas.service.ai.ScopeGuard;
 import com.picturecreate.doccanvas.service.ai.agent.AgentAssistService;
 import com.picturecreate.doccanvas.service.ai.agent.AgentAssistService.AssistOutcome;
@@ -130,8 +135,6 @@ class ApiEnvelopeTest {
     @Mock
     private ShareService shareService;
     @Mock
-    private BoardSnapshotService boardSnapshotService;
-    @Mock
     private QuotaService quotaService;
 
     private final UUID boardId = UUID.randomUUID();
@@ -152,7 +155,8 @@ class ApiEnvelopeTest {
         given(boardService.create(any(), anyString())).willReturn(board);
         given(boardService.getOwned(any(), any())).willReturn(board);
         given(boardService.rename(any(), any(), anyString())).willReturn(board);
-        given(boardLayoutService.updateLayoutStyle(any(), any(), anyString())).willReturn(board);
+        given(boardLayoutService.updateLayoutStyle(any(), any(), any(), anyString()))
+                .willReturn(new LayoutStyleUpdateResult(board, List.of(), board.getRevision()));
 
         MockMvc mvc = mvc(new BoardController(boardService, boardLayoutService, currentUserService, PROPERTIES));
 
@@ -179,20 +183,23 @@ class ApiEnvelopeTest {
 
         mvc.perform(patch("/api/boards/{boardId}/layout", boardId)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"layoutStyle\":\"LOGIC\"}"))
-                .andExpect(jsonPath("$.data.title").value("画布"));
+                        .content("{\"layoutStyle\":\"LOGIC\",\"expectedRevision\":0}"))
+                .andExpect(jsonPath("$.data.board.title").value("画布"))
+                .andExpect(jsonPath("$.data.revision").value(board.getRevision()));
+
+        given(boardLayoutService.applyLayout(any(), any(), any())).willReturn(new LayoutResult(List.of(), 5L));
+        mvc.perform(post("/api/boards/{boardId}/layout/apply", boardId).param("expectedRevision", "0"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.revision").value(5))
+                .andExpect(jsonPath("$.data.changedShapes", hasSize(0)));
     }
 
     @Test
-    @DisplayName("画布删除与整理：保持 204，不返回 JSON 包装")
+    @DisplayName("画布删除：保持 204，不返回 JSON 包装")
     void boardNoContentEndpoints() throws Exception {
         MockMvc mvc = mvc(new BoardController(boardService, boardLayoutService, currentUserService, PROPERTIES));
 
         mvc.perform(delete("/api/boards/{boardId}", boardId))
-                .andExpect(status().isNoContent())
-                .andExpect(content().string(""));
-
-        mvc.perform(post("/api/boards/{boardId}/layout/apply", boardId))
                 .andExpect(status().isNoContent())
                 .andExpect(content().string(""));
     }
@@ -201,10 +208,12 @@ class ApiEnvelopeTest {
     @DisplayName("图形节点接口：创建、列表、更新、删除")
     void shapeEndpoints() throws Exception {
         Shape shape = new Shape(boardId, "节点", "ellipse", 0, 0, 0, 120, 48);
-        given(shapeEditService.createNode(any(), any(), any(), any()))
-                .willReturn(new BoardActionApplier.CreateNodeResult(shape, List.of(shape), List.of()));
-        given(shapeEditService.updateFields(any(), any(), any(), any(), anyDouble(), anyDouble(), anyDouble(),
-                anyDouble(), any())).willReturn(shape);
+        given(shapeEditService.createNode(any(), any(), any(), any(), any()))
+                .willReturn(new BoardActionApplier.CreateNodeResult(shape, List.of(shape), List.of(), 1L, List.of(), List.of()));
+        given(shapeEditService.updateFields(any(), any(), any(), any(), any(), anyDouble(), anyDouble(), anyDouble(),
+                anyDouble(), any())).willReturn(new FieldUpdateResult(shape, 2L));
+        given(shapeEditService.delete(any(), any(), any(), any())).willReturn(
+                new DeleteResult(List.of(shapeId), List.of(edgeId), List.of(shape), 3L));
         given(shapeRepository.findByBoardIdOrderByCreatedAtAsc(any())).willReturn(List.of(shape));
         given(shapeRepository.findById(any())).willReturn(Optional.of(shape));
         given(shapeRepository.save(any())).willReturn(shape);
@@ -214,7 +223,7 @@ class ApiEnvelopeTest {
 
         mvc.perform(post("/api/boards/{boardId}/shapes", boardId)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"parentId\":null,\"title\":\"节点\"}"))
+                        .content("{\"parentId\":null,\"title\":\"节点\",\"expectedRevision\":0}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.created.title").value("节点"))
                 .andExpect(jsonPath("$.data.changedShapes", hasSize(1)))
@@ -226,12 +235,15 @@ class ApiEnvelopeTest {
 
         mvc.perform(patch("/api/shapes/{shapeId}", shapeId)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"title\":\"节点\",\"x\":10,\"y\":20,\"width\":120,\"height\":48}"))
-                .andExpect(jsonPath("$.data.title").value("节点"));
+                        .content("{\"title\":\"节点\",\"x\":10,\"y\":20,\"width\":120,\"height\":48,\"expectedRevision\":1}"))
+                .andExpect(jsonPath("$.data.revision").value(2))
+                .andExpect(jsonPath("$.data.changedShapes[0].title").value("节点"));
 
-        mvc.perform(delete("/api/shapes/{shapeId}", shapeId))
-                .andExpect(status().isNoContent())
-                .andExpect(content().string(""));
+        mvc.perform(delete("/api/shapes/{shapeId}", shapeId).param("expectedRevision", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.revision").value(3))
+                .andExpect(jsonPath("$.data.removedShapeIds[0]").value(shapeId.toString()))
+                .andExpect(jsonPath("$.data.removedEdgeIds[0]").value(edgeId.toString()));
     }
 
     @Test
@@ -239,32 +251,36 @@ class ApiEnvelopeTest {
     void structureEndpoints() throws Exception {
         BoardEdge edge = new BoardEdge(boardId, UUID.randomUUID(), UUID.randomUUID(), "关系");
         Shape shape = new Shape(boardId, "节点", "ellipse", 1, 0, 0, 100, 40);
-        given(shapeEditService.reorderChildren(any(), any(), any(), any())).willReturn(List.of(edge));
-        given(shapeEditService.adopt(any(), any(), any(), any()))
-                .willReturn(new AdoptionResult(List.of(new AdoptedNode("local-1", shape)), List.of(edge)));
-        given(shapeEditService.setCollapsed(any(), any(), any(), any(Boolean.class))).willReturn(shape);
+        given(shapeEditService.reorderChildren(any(), any(), any(), any(), any()))
+                .willReturn(new ReorderResult(List.of(edge), List.of(shape), 4L));
+        given(shapeEditService.adopt(any(), any(), any(), any(), any()))
+                .willReturn(new AdoptionResult(List.of(new AdoptedNode("local-1", shape)), List.of(edge), 5L));
+        given(shapeEditService.setCollapsed(any(), any(), any(), any(), anyBoolean()))
+                .willReturn(new CollapseResult(shape, List.of(shape), 6L));
 
         MockMvc mvc = mvc(new StructureController(shapeEditService, currentUserService));
 
         mvc.perform(patch("/api/boards/{boardId}/structure/order", boardId)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"parentId\":\"" + shapeId + "\",\"children\":[{\"edgeId\":\""
-                                + edgeId + "\",\"side\":\"RIGHT\"}]}"))
+                                + edgeId + "\",\"side\":\"RIGHT\"}],\"expectedRevision\":3}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data", hasSize(1)))
-                .andExpect(jsonPath("$.data[0].label").value("关系"));
+                .andExpect(jsonPath("$.data.revision").value(4))
+                .andExpect(jsonPath("$.data.changedEdges", hasSize(1)))
+                .andExpect(jsonPath("$.data.changedEdges[0].label").value("关系"));
 
         mvc.perform(post("/api/boards/{boardId}/structure/adopt", boardId)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"nodes\":[],\"edges\":[]}"))
+                        .content("{\"nodes\":[],\"edges\":[],\"expectedRevision\":4}"))
                 .andExpect(jsonPath("$.data.nodes", hasSize(1)))
                 .andExpect(jsonPath("$.data.nodes[0].localId").value("local-1"))
                 .andExpect(jsonPath("$.data.edges", hasSize(1)));
 
         mvc.perform(patch("/api/boards/{boardId}/structure/collapse", boardId)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"shapeId\":\"" + shapeId + "\",\"collapsed\":true}"))
-                .andExpect(jsonPath("$.data.title").value("节点"));
+                        .content("{\"shapeId\":\"" + shapeId + "\",\"collapsed\":true,\"expectedRevision\":5}"))
+                .andExpect(jsonPath("$.data.revision").value(6))
+                .andExpect(jsonPath("$.data.changedShapes[0].title").value("节点"));
     }
 
     @Test
@@ -287,7 +303,7 @@ class ApiEnvelopeTest {
         given(authService.login(any(LoginRequest.class))).willReturn(response);
         given(authService.refresh(anyString())).willReturn(response);
 
-        MockMvc mvc = mvc(new AuthController(authService));
+        MockMvc mvc = mvc(new AuthController(authService, currentUserService));
 
         mvc.perform(post("/api/auth/register")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -303,6 +319,10 @@ class ApiEnvelopeTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"refreshToken\":\"refresh\"}"))
                 .andExpect(jsonPath("$.data.token").value("access"));
+
+        mvc.perform(post("/api/auth/logout"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
     }
 
     @Test
@@ -354,7 +374,9 @@ class ApiEnvelopeTest {
 
         mvc.perform(get("/api/boards/{boardId}/files/{fileId}/content", boardId, UUID.randomUUID()))
                 .andExpect(status().isOk())
-                .andExpect(header().string("Content-Type", "text/plain"))
+                .andExpect(header().string("Content-Type", "application/octet-stream"))
+                .andExpect(header().string("Content-Disposition", "attachment"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
                 .andExpect(content().string("abc"));
 
         mvc.perform(delete("/api/boards/{boardId}/files/{fileId}", boardId, UUID.randomUUID()))
@@ -391,7 +413,7 @@ class ApiEnvelopeTest {
     void assistantEndpoints() throws Exception {
         given(scopeGuard.refuseReason("越界")).willReturn("只能处理画布相关问题");
         given(scopeGuard.refuseReason("帮我画一个分支")).willReturn(null);
-        given(agentAssistService.assist(any(), any(), anyString(), any(), any()))
+        given(agentAssistService.assist(any(), any(), anyString(), any(), any(), any()))
                 .willReturn(new AssistOutcome("已生成回答", null, UUID.randomUUID()));
 
         MockMvc mvc = mvc(new AiAssistantController(agentAssistService, currentUserService, scopeGuard));
@@ -454,37 +476,23 @@ class ApiEnvelopeTest {
     @Test
     @DisplayName("分享接口：生成链接与公开读取")
     void shareEndpoints() throws Exception {
-        given(shareService.createShareLink(any(), any())).willReturn(new ShareLinkResponse("share-token"));
+        given(shareService.createShareLink(any(), any()))
+                .willReturn(new ShareLinkResponse("share-token", Instant.now().plusSeconds(3600)));
         given(shareService.readSharedBoard(anyString())).willReturn(new SharedBoardResponse(
-                boardId, "分享画布", List.of(), List.of(), "{}", "LOGIC"));
+                "分享画布", List.of(), List.of(), "LOGIC", List.of(), List.of(), List.of()));
 
         MockMvc mvc = mvc(new ShareController(shareService, currentUserService));
 
         mvc.perform(post("/api/boards/{boardId}/share", boardId))
-                .andExpect(jsonPath("$.data.token").value("share-token"));
+                .andExpect(jsonPath("$.data.token").value("share-token"))
+                .andExpect(jsonPath("$.data.expiresAt").isNotEmpty());
 
         mvc.perform(get("/api/share/{token}", "share-token"))
                 .andExpect(jsonPath("$.data.title").value("分享画布"));
-    }
 
-    @Test
-    @DisplayName("快照接口：无快照时 data=null，保存后返回快照")
-    void snapshotEndpoints() throws Exception {
-        BoardSnapshot snapshot = new BoardSnapshot(boardId, "{}", 1);
-        given(boardSnapshotService.latest(any(), any())).willReturn(Optional.empty());
-        given(boardSnapshotService.save(any(), any(), anyString())).willReturn(snapshot);
-
-        MockMvc mvc = mvc(new SnapshotController(boardSnapshotService, currentUserService));
-
-        mvc.perform(get("/api/boards/{boardId}/snapshot", boardId))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data").value(nullValue()));
-
-        mvc.perform(post("/api/boards/{boardId}/snapshot", boardId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"snapshotJson\":\"{}\"}"))
-                .andExpect(jsonPath("$.data.snapshotJson").value("{}"));
+        mvc.perform(delete("/api/boards/{boardId}/share/{token}", boardId, "share-token"))
+                .andExpect(status().isNoContent())
+                .andExpect(content().string(""));
     }
 
     @Test

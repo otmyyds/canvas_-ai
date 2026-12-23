@@ -31,18 +31,19 @@ public class ShareLink extends BaseEntity {
     @Column(nullable = false)
     private String permission;
 
-    /** 过期时间（null 表示永不过期） */
-    @Column(name = "expires_at")
+    /** 过期时间（必填，分享链接默认有有效期） */
+    @Column(name = "expires_at", nullable = false)
     private Instant expiresAt;
 
     protected ShareLink() {
     }
 
-    public ShareLink(UUID boardId, UUID ownerId, String token, String permission) {
+    public ShareLink(UUID boardId, UUID ownerId, String token, String permission, Instant expiresAt) {
         this.boardId = boardId;
         this.ownerId = ownerId;
         this.token = token;
         this.permission = permission;
+        this.expiresAt = expiresAt;
     }
 
     public UUID getBoardId() {

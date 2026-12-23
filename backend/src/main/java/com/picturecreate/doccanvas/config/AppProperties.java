@@ -28,7 +28,9 @@ public record AppProperties(Cors cors, Ai ai, RustFs rustfs) {
     public record Task(
             int perUserConcurrency,
             int perBoardWriteConcurrency,
-            int consumerConcurrency) {
+            int consumerConcurrency,
+            int lockTtlSeconds,
+            long heartbeatIntervalMs) {
     }
 
     /** Agent 独立预算，不复用旧生成管线的 3 次模型调用上限 */
@@ -59,8 +61,9 @@ public record AppProperties(Cors cors, Ai ai, RustFs rustfs) {
             int branchPerUserParallelism) {
     }
 
-    /** 每用户配额 */
-    public record Quota(long dailyTokensPerUser, long dailyTasksPerUser) {
+    /** 每日配额：每用户上限 + 全站熔断上限（0 表示不限制） */
+    public record Quota(long dailyTokensPerUser, long dailyTasksPerUser, long dailyGlobalTasks,
+            long dailyGlobalTokens) {
     }
 
     public record Image(String apiKey, String baseUrl, String model) {

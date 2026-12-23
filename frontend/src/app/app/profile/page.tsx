@@ -15,7 +15,7 @@ import {
   ShieldCheck,
   User
 } from "lucide-react";
-import { api, authToken } from "@/lib/api";
+import { api, authToken, clearAuthSession } from "@/lib/api";
 import type { UserProfile } from "@/lib/api";
 import { Button, Input, Label } from "@/components/ui";
 import { ThemePicker } from "@/components/theme-picker";
@@ -100,11 +100,19 @@ export default function ProfilePage() {
     setSavingProfile(true);
     setProfileFeedback(undefined);
     try {
+      const previousEmail = (profile?.email ?? "").toLowerCase();
       const updated = await api.updateProfile({ displayName: name, email: mail });
+      if (previousEmail && previousEmail !== updated.email.toLowerCase()) {
+        // 修改邮箱后后端递增 tokenVersion，当前访问/刷新令牌全部失效，必须重新登录
+        clearAuthSession();
+        window.sessionStorage.setItem("dc_login_notice", "邮箱已修改，请使用新邮箱重新登录");
+        router.replace("/login");
+        return;
+      }
       setProfile(updated);
       setDisplayName(updated.displayName);
       setEmail(updated.email);
-      setProfileFeedback({ type: "success", text: "资料已更新，新邮箱将用于下次登录" });
+      setProfileFeedback({ type: "success", text: "资料已更新" });
     } catch (err) {
       setProfileFeedback({
         type: "error",
@@ -132,7 +140,10 @@ export default function ProfilePage() {
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
-      setPasswordFeedback({ type: "success", text: "密码已修改，下次登录请使用新密码" });
+      // 修改密码后后端递增 tokenVersion，当前令牌立即失效，需要重新登录
+      clearAuthSession();
+      window.sessionStorage.setItem("dc_login_notice", "密码已修改，请使用新密码重新登录");
+      router.replace("/login");
     } catch (err) {
       setPasswordFeedback({
         type: "error",

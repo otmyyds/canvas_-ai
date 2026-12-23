@@ -20,12 +20,15 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.stereotype.Component;
 
 import com.picturecreate.doccanvas.common.JwtService;
+import com.picturecreate.doccanvas.domain.UserAccount;
 import com.picturecreate.doccanvas.repository.BoardRepository;
+import com.picturecreate.doccanvas.repository.UserAccountRepository;
 
 /**
  * WebSocket/STOMP 认证与订阅鉴权。
  * CONNECT 必须携带 Authorization: Bearer <accessToken>；
- * SUBSCRIBE 只允许订阅当前用户拥有的画布任务 topic。
+ * SUBSCRIBE 只允许订阅当前用户拥有的画布任务 topic；
+ * SEND 一律拒绝：当前项目没有客户端上行消息，任务事件只允许服务端 SimpMessagingTemplate 发布。
  */
 @Component
 @Profile("!lite")
@@ -35,10 +38,13 @@ public class WebSocketAuthInterceptor implements ChannelInterceptor {
 
     private final JwtService jwtService;
     private final BoardRepository boardRepository;
+    private final UserAccountRepository userAccountRepository;
 
-    public WebSocketAuthInterceptor(JwtService jwtService, BoardRepository boardRepository) {
+    public WebSocketAuthInterceptor(JwtService jwtService, BoardRepository boardRepository,
+            UserAccountRepository userAccountRepository) {
         this.jwtService = jwtService;
         this.boardRepository = boardRepository;
+        this.userAccountRepository = userAccountRepository;
     }
 
     @Override
@@ -51,6 +57,9 @@ public class WebSocketAuthInterceptor implements ChannelInterceptor {
             authenticate(accessor);
         } else if (StompCommand.SUBSCRIBE.equals(accessor.getCommand())) {
             authorizeSubscription(accessor);
+        } else if (StompCommand.SEND.equals(accessor.getCommand())) {
+            // 禁止任何客户端直接 SEND 到 /topic 等目的地，防止伪造任务事件
+            throw new MessagingException("客户端不允许发送消息");
         }
         return message;
     }
@@ -60,12 +69,16 @@ public class WebSocketAuthInterceptor implements ChannelInterceptor {
         if (header == null || !header.startsWith("Bearer ")) {
             throw new MessagingException("WebSocket 未认证");
         }
-        UUID userId = jwtService.parseAccessToken(header.substring(7));
-        if (userId == null) {
+        JwtService.TokenClaims claims = jwtService.parseAccessToken(header.substring(7));
+        if (claims == null) {
             throw new MessagingException("WebSocket 登录已过期");
         }
+        UserAccount user = userAccountRepository.findById(claims.userId()).orElse(null);
+        if (user == null || user.getTokenVersion() != claims.tokenVersion()) {
+            throw new MessagingException("WebSocket 登录已失效");
+        }
         var authentication = new UsernamePasswordAuthenticationToken(
-                userId, null, List.of(new SimpleGrantedAuthority("ROLE_USER")));
+                claims.userId(), null, List.of(new SimpleGrantedAuthority("ROLE_USER")));
         accessor.setUser(authentication);
     }
 

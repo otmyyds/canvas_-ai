@@ -4,6 +4,7 @@ import org.springframework.context.annotation.Profile;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -15,6 +16,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -28,6 +30,7 @@ import com.picturecreate.doccanvas.service.CurrentUser;
 import com.picturecreate.doccanvas.service.CurrentUserService;
 import com.picturecreate.doccanvas.service.FileService;
 import com.picturecreate.doccanvas.storage.ObjectStorageService.StoredObjectContent;
+import com.picturecreate.doccanvas.domain.SourceFile;
 
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -86,8 +89,22 @@ public class FileController {
         CurrentUser user = currentUserService.resolve(request);
         log.info("读取资料内容：boardId={} fileId={}", boardId, fileId);
         StoredObjectContent content = fileService.readContent(fileId, user);
+        String contentType = content.contentType() == null ? "" : content.contentType().toLowerCase(Locale.ROOT);
+        boolean inlineImage = contentType.equals("image/png") || contentType.equals("image/jpeg")
+                || contentType.equals("image/jpg") || contentType.equals("image/webp")
+                || contentType.equals("image/gif");
+        if (!inlineImage) {
+            // 非图片资料一律按附件下载，不回显客户端声明的 Content-Type，避免 HTML/SVG 被浏览器内联执行
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                    .header(HttpHeaders.CONTENT_DISPOSITION, "attachment")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .cacheControl(CacheControl.noCache())
+                    .body(content.bytes());
+        }
         return ResponseEntity.ok()
-                .contentType(MediaType.parseMediaType(content.contentType()))
+                .contentType(MediaType.parseMediaType(contentType))
+                .header("X-Content-Type-Options", "nosniff")
                 .cacheControl(CacheControl.noCache())
                 .body(content.bytes());
     }
@@ -105,5 +122,14 @@ public class FileController {
         CurrentUser user = currentUserService.resolve(request);
         log.info("删除资料：boardId={} fileId={}", boardId, fileId);
         fileService.delete(fileId, user);
+    }
+
+    /** 手动重建向量索引：用于向量化失败后的重试 */
+    @PostMapping("/{fileId}/reindex")
+    public Result<FileResponse> reindex(@PathVariable UUID boardId, @PathVariable UUID fileId,
+            HttpServletRequest request) {
+        CurrentUser user = currentUserService.resolve(request);
+        SourceFile file = fileService.reindex(boardId, fileId, user);
+        return Result.success(FileResponse.from(file));
     }
 }

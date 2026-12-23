@@ -3,15 +3,40 @@ import type {
   AssistResult,
   Board,
   BoardAsset,
+  BoardCanvasBinding,
+  BoardCanvasElement,
+  BoardCanvasResponse,
+  BoardCanvasSaveRequest,
   BoardEdge,
   BoardLayoutStyle,
+  BoardLayoutUpdateResponse,
+  BoardMutationResponse,
   BoardPage,
   BoardShape,
+  CanvasRevisionResponse,
   MetaFeatures,
+  ProjectCamera,
+  ProjectImportResponse,
   ShapeMutationDelta,
   SharedBoard,
   SourceFile
 } from "@/lib/types";
+
+/** 携带 HTTP 状态码的请求错误：409 冲突需要触发前端重载，而不是普通报错 */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+/** 是否为 409 并发冲突（revision / 元素版本不一致） */
+export function isApiConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409;
+}
 
 /**
  * 后端 API 基地址（来自 .env 的 NEXT_PUBLIC_API_BASE，默认 localhost:8080）。
@@ -146,14 +171,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     if (typeof window !== "undefined") {
       window.location.href = "/login";
     }
-    throw new Error("登录已过期，请重新登录");
+    throw new ApiError("登录已过期，请重新登录", 401);
   }
 
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as
-      | (Partial<ApiResult<unknown>> & { error?: string })
-      | null;
-    throw new Error(toChineseError(body?.message ?? body?.error ?? `请求失败（${response.status}）`));
+    throw await toApiError(response, `请求失败（${response.status}）`);
   }
 
   if (response.status === 204) {
@@ -174,6 +196,14 @@ function doRequest(path: string, init?: RequestInit): Promise<Response> {
       ...(init?.headers ?? {})
     }
   });
+}
+
+/** 解析非 2xx 响应体并转成带状态码的中文 ApiError */
+async function toApiError(response: Response, fallback: string): Promise<ApiError> {
+  const body = (await response.json().catch(() => null)) as
+    | (Partial<ApiResult<unknown>> & { error?: string })
+    | null;
+  return new ApiError(toChineseError(body?.message ?? body?.error ?? fallback), response.status);
 }
 
 /** 用刷新令牌换取新访问令牌；成功返回 true，失败（无刷新令牌/接口报错）返回 false */
@@ -230,15 +260,18 @@ export const api = {
     method: "PATCH",
     body: JSON.stringify({ title })
   }),
-  /** 切换思维导图排布风格，后端立即重排并返回最新画布 */
-  updateBoardLayout: (boardId: string, layoutStyle: BoardLayoutStyle) =>
-    request<Board>(`/api/boards/${boardId}/layout`, {
+  /** 切换思维导图排布风格，后端立即重排并返回最新画布与变更节点 */
+  updateBoardLayout: (boardId: string, layoutStyle: BoardLayoutStyle, expectedRevision: number) =>
+    request<BoardLayoutUpdateResponse>(`/api/boards/${boardId}/layout`, {
       method: "PATCH",
-      body: JSON.stringify({ layoutStyle })
+      body: JSON.stringify({ layoutStyle, expectedRevision })
     }),
-  /** 整理画布：按连通分量重排整张画布 */
-  applyBoardLayout: (boardId: string) =>
-    request<void>(`/api/boards/${boardId}/layout/apply`, { method: "POST" }),
+  /** 整理画布：按连通分量重排整张画布，返回 revision 与变更节点 */
+  applyBoardLayout: (boardId: string, expectedRevision: number) =>
+    request<BoardMutationResponse>(
+      `/api/boards/${boardId}/layout/apply?expectedRevision=${expectedRevision}`,
+      { method: "POST" }
+    ),
   deleteBoard: (boardId: string) => request<void>(`/api/boards/${boardId}`, { method: "DELETE" }),
   /** 上传画布封面缩略图（multipart/form-data） */
   uploadCover: async (boardId: string, blob: Blob) => {
@@ -252,10 +285,7 @@ export const api = {
       body: form
     });
     if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as
-        | (Partial<ApiResult<unknown>> & { error?: string })
-        | null;
-      throw new Error(toChineseError(body?.message ?? body?.error ?? `上传封面失败（${response.status}）`));
+      throw await toApiError(response, `上传封面失败（${response.status}）`);
     }
     const body = (await response.json()) as ApiResult<Board>;
     return body.data;
@@ -269,16 +299,63 @@ export const api = {
     return token ? `${base}&token=${encodeURIComponent(token)}` : base;
   },
 
-  // ===== 快照 =====
-  getBoardSnapshot: (boardId: string) => request<{ id: string; boardId: string; snapshotJson: string; version: number; createdAt: string } | null>(`/api/boards/${boardId}/snapshot`),
+  // ===== 画布规范化读写（自由元素 + 绑定；结构化节点/连线随响应一起返回） =====
+  getBoardCanvas: (boardId: string, viewport?: { minX: number; minY: number; maxX: number; maxY: number }) => {
+    const query = viewport
+      ? `?minX=${viewport.minX}&minY=${viewport.minY}&maxX=${viewport.maxX}&maxY=${viewport.maxY}`
+      : "";
+    return request<BoardCanvasResponse>(`/api/boards/${boardId}/canvas${query}`);
+  },
+  saveBoardCanvas: (boardId: string, body: BoardCanvasSaveRequest) =>
+    request<CanvasRevisionResponse>(`/api/boards/${boardId}/canvas`, {
+      method: "PUT",
+      body: JSON.stringify(body)
+    }),
+  /** 页面卸载时的尽力保存（fetch keepalive，不等待响应；超过 keepalive 大小限制由浏览器丢弃） */
+  saveBoardCanvasKeepalive: (boardId: string, body: BoardCanvasSaveRequest) => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    void fetch(`${API_BASE}/api/boards/${boardId}/canvas`, {
+      method: "PUT",
+      keepalive: true,
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders()
+      },
+      body: JSON.stringify(body)
+    }).catch(() => undefined);
+  },
+
+  // ===== 项目文件 .doccanvas.json =====
+  exportBoardProject: (boardId: string, body: { camera: ProjectCamera; expectedRevision?: number | null }) =>
+    request<Record<string, unknown>>(`/api/boards/${boardId}/project/export`, {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+  importProjectAsNew: (projectJson: string, title?: string) => {
+    const query = title ? `?title=${encodeURIComponent(title)}` : "";
+    return request<ProjectImportResponse>(`/api/projects/import${query}`, {
+      method: "POST",
+      body: projectJson
+    });
+  },
+  importProjectOverwrite: (boardId: string, expectedRevision: number, projectJson: string) =>
+    request<ProjectImportResponse>(`/api/boards/${boardId}/project/import?expectedRevision=${expectedRevision}`, {
+      method: "POST",
+      body: projectJson
+    }),
 
   // ===== 图形节点（思维导图/流程图节点） =====
   listEdges: (boardId: string) => request<BoardEdge[]>(`/api/boards/${boardId}/edges`),
   listShapes: (boardId: string) => request<BoardShape[]>(`/api/boards/${boardId}/shapes`),
   /** 删除图形节点（白板删除元素时同步调用，避免刷新复活）；思维导图会连带删除子树与连线 */
-  deleteShape: (shapeId: string) => request<void>(`/api/shapes/${shapeId}`, { method: "DELETE" }),
+  deleteShape: (shapeId: string, expectedRevision: number) =>
+    request<BoardMutationResponse>(`/api/shapes/${shapeId}?expectedRevision=${expectedRevision}`, {
+      method: "DELETE"
+    }),
   /** 新建节点：parentId 为 null 时创建独立根节点，否则在父节点下新建子节点并重排所属分量 */
-  createShape: (boardId: string, body: { parentId: string | null; title?: string }) =>
+  createShape: (boardId: string, body: { parentId: string | null; title?: string; expectedRevision: number }) =>
     request<ShapeMutationDelta>(`/api/boards/${boardId}/shapes`, {
       method: "POST",
       body: JSON.stringify(body)
@@ -294,21 +371,23 @@ export const api = {
       height: number;
       /** 视觉属性；不传表示本次不改 */
       visual?: Record<string, string> | null;
+      /** 期望的画布内容版本 */
+      expectedRevision: number;
     }
-  ) => request<BoardShape>(`/api/shapes/${shapeId}`, { method: "PATCH", body: JSON.stringify(body) }),
+  ) => request<BoardMutationResponse>(`/api/shapes/${shapeId}`, { method: "PATCH", body: JSON.stringify(body) }),
   /** 调整某个节点的子节点顺序；逻辑图一级分支同时提交左右侧，后端重排该分量 */
   reorderChildren: (
     boardId: string,
-    body: { parentId: string; children: { edgeId: string; side?: "LEFT" | "RIGHT" | null }[] }
-  ) => request<BoardEdge[]>(`/api/boards/${boardId}/structure/order`, {
+    body: { parentId: string; children: { edgeId: string; side?: "LEFT" | "RIGHT" | null }[]; expectedRevision: number }
+  ) => request<BoardMutationResponse>(`/api/boards/${boardId}/structure/order`, {
     method: "PATCH",
     body: JSON.stringify(body)
   }),
   /** 折叠/展开节点：折叠后后端重排该分量，前端隐藏其后代 */
-  setCollapsed: (boardId: string, shapeId: string, collapsed: boolean) =>
-    request<BoardShape>(`/api/boards/${boardId}/structure/collapse`, {
+  setCollapsed: (boardId: string, shapeId: string, collapsed: boolean, expectedRevision: number) =>
+    request<BoardMutationResponse>(`/api/boards/${boardId}/structure/collapse`, {
       method: "PATCH",
-      body: JSON.stringify({ shapeId, collapsed })
+      body: JSON.stringify({ shapeId, collapsed, expectedRevision })
     }),
   /** 纳管画布上手绘的图形与连线（原坐标尺寸落库，不触发布局） */
   adoptStructure: (
@@ -325,9 +404,10 @@ export const api = {
         height: number;
         visual?: Record<string, string>;
       }[];
-      edges: { fromLocalId: string; toLocalId: string }[];
+      edges: { localId: string; fromLocalId: string; toLocalId: string }[];
+      expectedRevision: number;
     }
-  ) => request<{ nodes: { localId: string; shape: BoardShape }[]; edges: BoardEdge[] }>(
+  ) => request<{ nodes: { localId: string; shape: BoardShape }[]; edges: BoardEdge[]; revision: number }>(
     `/api/boards/${boardId}/structure/adopt`,
     { method: "POST", body: JSON.stringify(body) }
   ),
@@ -339,6 +419,9 @@ export const api = {
   // ===== 文件 =====
   listFiles: (boardId: string) => request<SourceFile[]>(`/api/boards/${boardId}/files`),
   deleteFile: (boardId: string, fileId: string) => request<void>(`/api/boards/${boardId}/files/${fileId}`, { method: "DELETE" }),
+  /** 手动重建资料向量索引：向量化失败后重新入队 */
+  reindexFile: (boardId: string, fileId: string) =>
+    request<SourceFile>(`/api/boards/${boardId}/files/${fileId}/reindex`, { method: "POST" }),
   /** 上传文件（multipart/form-data，需要带认证头但无 Content-Type，交给浏览器设置 boundary） */
   uploadFile: async (boardId: string, file: File) => {
     const form = new FormData();
@@ -351,24 +434,15 @@ export const api = {
       body: form
     });
     if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as
-        | (Partial<ApiResult<unknown>> & { error?: string })
-        | null;
-      throw new Error(toChineseError(body?.message ?? body?.error ?? `上传失败（${response.status}）`));
+      throw await toApiError(response, `上传失败（${response.status}）`);
     }
     const body = (await response.json()) as ApiResult<SourceFile>;
     return body.data;
   },
 
-  // ===== 快照 =====
-  saveSnapshot: (boardId: string, snapshotJson: string) =>
-    request<{ id: string; boardId: string; snapshotJson: string; version: number; createdAt: string }>(
-      `/api/boards/${boardId}/snapshot`,
-      {
-        method: "POST",
-        body: JSON.stringify({ snapshotJson })
-      }
-    ),
+  /** 分享页图片直链：公开访问，凭分享 token 校验归属 */
+  sharedAssetContentUrl: (token: string, assetId: string) =>
+    `${API_BASE}/api/share/${encodeURIComponent(token)}/assets/${assetId}/content`,
   /** 图片直链：<img src> 无法带 Authorization 头，用 query param 传 token */
   fileContentUrl: (boardId: string, fileId: string) => {
     const token = authToken.get();
@@ -382,18 +456,28 @@ export const api = {
    * selection 携带用户当前选中的图形节点真实 id，用于「编辑选中元素」任务。
    * sessionId 为空时后端新建会话，响应会带回会话 id 供后续多轮复用。
    */
-  assist: (boardId: string, prompt: string, selection?: { shapeIds: string[] }, sessionId?: string) =>
+  assist: (
+    boardId: string,
+    prompt: string,
+    selection?: { shapeIds: string[] },
+    sessionId?: string,
+    idempotencyKey?: string
+  ) =>
     request<AssistResult>(`/api/boards/${boardId}/assist`, {
       method: "POST",
       body: JSON.stringify({
         prompt,
         selectedShapeIds: selection?.shapeIds ?? [],
-        sessionId: sessionId ?? null
+        sessionId: sessionId ?? null,
+        idempotencyKey: idempotencyKey ?? null
       })
     }),
 
   // ===== 分享 =====
-  createShareLink: (boardId: string) => request<{ token: string }>(`/api/boards/${boardId}/share`, { method: "POST" }),
+  createShareLink: (boardId: string) =>
+    request<{ token: string; expiresAt: string }>(`/api/boards/${boardId}/share`, { method: "POST" }),
+  revokeShareLink: (boardId: string, token: string) =>
+    request<void>(`/api/boards/${boardId}/share/${encodeURIComponent(token)}`, { method: "DELETE" }),
   getSharedBoard: (token: string) => request<SharedBoard>(`/api/share/${token}`),
 
   // ===== 资产（AI 生成图片 / 用户上传图片） =====
@@ -410,10 +494,7 @@ export const api = {
       body: form
     });
     if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as
-        | (Partial<ApiResult<unknown>> & { error?: string })
-        | null;
-      throw new Error(toChineseError(body?.message ?? body?.error ?? `上传图片失败（${response.status}）`));
+      throw await toApiError(response, `上传图片失败（${response.status}）`);
     }
     const body = (await response.json()) as ApiResult<BoardAsset>;
     return body.data;
@@ -449,6 +530,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ email, password })
     }),
+  /** 退出登录：后端递增 tokenVersion，使该用户已签发的访问令牌与刷新令牌全部失效 */
+  logout: () => request<void>("/api/auth/logout", { method: "POST" }),
 
   // ===== 用户 =====
   /** 当前登录用户的资料（含注册时间、最近更新、画布数量） */

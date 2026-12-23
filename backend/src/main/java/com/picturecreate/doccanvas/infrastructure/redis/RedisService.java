@@ -4,7 +4,9 @@ import org.springframework.context.annotation.Profile;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
+import org.redisson.api.AutoClaimResult;
 import org.redisson.api.RBucket;
 import org.redisson.api.RStream;
 import org.redisson.api.RedissonClient;
@@ -86,6 +88,37 @@ public class RedisService {
             processor.process(entry.getKey(), entry.getValue());
         }
         return true;
+    }
+
+    /**
+     * PEL 回收：用 XAUTOCLAIM 接管空闲超过 minIdleMs 的未确认消息并处理。
+     * 消费者崩溃或 ACK 失败后，消息仍留在 PEL 里，由该扫描重新投递给存活消费者。
+     *
+     * @return 接管并处理的消息数量
+     */
+    public int streamAutoClaimMessages(
+            String streamKey,
+            String groupName,
+            String consumerName,
+            long minIdleMs,
+            int count,
+            StreamMessageProcessor processor) {
+        RStream<String, String> stream = redissonClient.getStream(streamKey, StringCodec.INSTANCE);
+        AutoClaimResult<String, String> claimed = stream.autoClaim(groupName, consumerName, minIdleMs,
+                TimeUnit.MILLISECONDS, StreamMessageId.MIN, count);
+        if (claimed == null || claimed.getMessages() == null || claimed.getMessages().isEmpty()) {
+            return 0;
+        }
+        int processed = 0;
+        for (Map.Entry<StreamMessageId, Map<String, String>> entry : claimed.getMessages().entrySet()) {
+            try {
+                processor.process(entry.getKey(), entry.getValue());
+            } catch (Exception e) {
+                log.error("处理 PEL 接管消息失败：messageId={} error={}", entry.getKey(), e.getMessage(), e);
+            }
+            processed++;
+        }
+        return processed;
     }
 
     /** 创建消费者组（组已存在则忽略） */

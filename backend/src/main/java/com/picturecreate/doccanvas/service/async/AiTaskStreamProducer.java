@@ -2,6 +2,7 @@ package com.picturecreate.doccanvas.service.async;
 
 import org.springframework.context.annotation.Profile;
 
+import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 
@@ -9,6 +10,7 @@ import org.springframework.stereotype.Component;
 
 import com.picturecreate.doccanvas.common.async.AbstractStreamProducer;
 import com.picturecreate.doccanvas.common.constant.AiTaskStreamConstants;
+import com.picturecreate.doccanvas.domain.AiTaskStatus;
 import com.picturecreate.doccanvas.infrastructure.redis.RedisService;
 import com.picturecreate.doccanvas.repository.AiTaskRepository;
 
@@ -55,10 +57,12 @@ public class AiTaskStreamProducer extends AbstractStreamProducer<UUID> {
 
     @Override
     protected void onSendFailed(UUID taskId, String error) {
-        // 入队失败则任务永远无法执行，立即落 FAILED，避免卡在 QUEUED
-        taskRepository.findById(taskId).ifPresent(task -> {
-            task.markFailed("任务入队失败：" + truncateError(error));
-            taskRepository.save(task);
-        });
+        // 入队失败则任务永远无法执行，条件更新 QUEUED → FAILED，避免卡在 QUEUED；不覆盖已被认领的任务
+        try {
+            taskRepository.markFailedIfQueued(taskId, AiTaskStatus.QUEUED, AiTaskStatus.FAILED,
+                    "任务入队失败：" + truncateError(error), Instant.now());
+        } catch (Exception exception) {
+            log.warn("入队失败标记任务失败时出错：taskId={} error={}", taskId, exception.getMessage());
+        }
     }
 }

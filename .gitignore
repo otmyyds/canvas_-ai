@@ -33,3 +33,6 @@ Thumbs.db
 *.bak
 *.bak2
 frontend/tsconfig.tsbuildinfo
+
+# 基准输出（本地生成，不入库）
+benchmark-results/

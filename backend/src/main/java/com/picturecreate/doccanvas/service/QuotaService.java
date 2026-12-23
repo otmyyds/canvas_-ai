@@ -58,12 +58,14 @@ public class QuotaService {
      * 任务数上限不在这里拦截：用户仍可以继续对话，只是不能再创建新任务。
      */
     public void assertTokensAvailable(CurrentUser user) {
+        AppProperties.Quota config = properties.ai().quota();
         UsageSnapshot snapshot = snapshot(user);
         if (overTokenLimit(snapshot.totalTokens(), snapshot.dailyTokenLimit())) {
             metrics.quotaRejected("tokens");
             throw new QuotaExceededException("今日 AI token 用量已达上限（" + snapshot.dailyTokenLimit()
                     + "），请明天再试");
         }
+        assertGlobalBudget(config, LocalDate.now(), false);
     }
 
     /**
@@ -76,6 +78,8 @@ public class QuotaService {
         long taskLimit = config.dailyTasksPerUser() > 0 ? config.dailyTasksPerUser() : Long.MAX_VALUE;
         long tokenLimit = config.dailyTokensPerUser() > 0 ? config.dailyTokensPerUser() : Long.MAX_VALUE;
         LocalDate today = LocalDate.now();
+        // 全站日预算熔断：批量注册刷额度也绕不过全站上限
+        assertGlobalBudget(config, today, true);
         if (usageRepository.reserveTask(user.id(), today, taskLimit, tokenLimit) > 0) {
             return;
         }
@@ -113,6 +117,20 @@ public class QuotaService {
     /** 0 表示不限制 */
     private boolean overTokenLimit(long totalTokens, long limit) {
         return limit > 0 && totalTokens >= limit;
+    }
+
+    /** 全站每日预算熔断：0 表示不限制；并发下允许少量超额，只做成本熔断 */
+    private void assertGlobalBudget(AppProperties.Quota config, LocalDate today, boolean checkTasks) {
+        if (checkTasks && config.dailyGlobalTasks() > 0
+                && usageRepository.sumTasks(today) >= config.dailyGlobalTasks()) {
+            metrics.quotaRejected("global_tasks");
+            throw new QuotaExceededException("今日全站 AI 任务数已达上限，请明天再试");
+        }
+        if (config.dailyGlobalTokens() > 0
+                && usageRepository.sumTokens(today) >= config.dailyGlobalTokens()) {
+            metrics.quotaRejected("global_tokens");
+            throw new QuotaExceededException("今日全站 AI token 用量已达上限，请明天再试");
+        }
     }
 
     /** 当日用量快照；上限为 0 时表示不限制 */

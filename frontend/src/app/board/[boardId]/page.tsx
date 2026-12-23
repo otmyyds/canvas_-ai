@@ -4,7 +4,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Loader2, Share2 } from "lucide-react";
 import { api, authUser } from "@/lib/api";
-import type { BoardLayoutStyle, MetaFeatures, TaskEvent } from "@/lib/types";
+import type { BoardLayoutStyle, BoardLayoutUpdateResponse, MetaFeatures, TaskEvent } from "@/lib/types";
 import { useBoardStore } from "@/lib/use-board-store";
 import { useTaskStream } from "@/lib/use-task-stream";
 import { WhiteboardEditor } from "@/components/whiteboard/whiteboard-editor";
@@ -19,7 +19,8 @@ const DEFAULT_FEATURES: MetaFeatures = {
   imageUploadEnabled: true,
   shareEnabled: false,
   registrationEnabled: false,
-  setupEnabled: false
+  setupEnabled: false,
+  projectMaxImages: 10
 };
 
 /**
@@ -64,21 +65,25 @@ export default function BoardPage() {
 
 function BoardEditor({ boardId }: { boardId: string }) {
   const router = useRouter();
-  const { board, edges, shapes, tasks, files, assets, setBoard, setEdges, setShapes, setTasks, setFiles, setAssets,
-    upsertTask, applyShapeDelta } = useBoardStore();
+  const { board, edges, shapes, canvasElements, canvasBindings, tasks, files, assets, setBoard, setBoardRevision, setEdges,
+    setShapes, setCanvasElements, setCanvasBindings, setTasks, setFiles, setAssets, upsertTask, applyBoardMutation } = useBoardStore();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const [features, setFeatures] = useState<MetaFeatures>(DEFAULT_FEATURES);
   const [leaving, setLeaving] = useState(false);
-  const flushBeforeLeaveRef = useRef<(() => Promise<void>) | null>(null);
-  const handleFlushReady = useCallback((flush: (() => Promise<void>) | null) => {
+  const flushBeforeLeaveRef = useRef<(() => Promise<boolean>) | null>(null);
+  const handleFlushReady = useCallback((flush: (() => Promise<boolean>) | null) => {
     flushBeforeLeaveRef.current = flush;
   }, []);
   const [canvasRevision, setCanvasRevision] = useState(0);
-  // 清空画布信号：CLEAR_CANVAS 步骤完成时递增，驱动白板清空 tldraw 内容
+  // 清空画布信号：CLEAR_CANVAS 步骤完成并回查确认后递增，驱动白板清空 tldraw 内容
   const [canvasClear, setCanvasClear] = useState(0);
-  // 画布重载信号：任务失败/中断时后端已回退，递增后白板重新载入恢复出的快照
+  // 画布重载信号：任务失败/中断回退或 409 冲突时递增，白板重新载入服务端数据
   const [canvasReload, setCanvasReload] = useState(0);
+  // 重载原因：rollback=AI 回退（重载后继续保存）；conflict=版本冲突（只载入最新内容）
+  const [reloadKind, setReloadKind] = useState<"rollback" | "conflict">("rollback");
+  // 封面刷新信号：AI 任务收尾/回滚后递增，编辑器据此刷新封面
+  const [coverSignal, setCoverSignal] = useState(0);
   // 全量刷新请求序号：旧响应晚到时直接丢弃，避免覆盖新画布状态
   const loadSeqRef = useRef(0);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -91,15 +96,17 @@ function BoardEditor({ boardId }: { boardId: string }) {
   useEffect(() => {
     sessionIdRef.current = loadAgentSessionId(boardId);
   }, [boardId]);
-  // 分享链接复制状态
+  // 分享链接复制状态与过期时间
   const [shareCopied, setShareCopied] = useState(false);
+  const [shareExpiresAt, setShareExpiresAt] = useState<string>();
 
   async function share() {
     if (!features.shareEnabled) {
       return;
     }
     try {
-      const { token } = await api.createShareLink(boardId);
+      const { token, expiresAt } = await api.createShareLink(boardId);
+      setShareExpiresAt(expiresAt);
       const url = `${window.location.origin}/share/${token}`;
       await navigator.clipboard.writeText(url);
       setShareCopied(true);
@@ -109,15 +116,28 @@ function BoardEditor({ boardId }: { boardId: string }) {
     }
   }
 
-  /** 返回工作台前先保存快照并刷新封面，避免卡片封面滞后 */
+  /** 返回工作台前先保存并刷新封面；保存失败时必须用户确认才允许离开 */
   async function leaveBoard() {
     if (leaving) {
       return;
     }
     setLeaving(true);
     try {
-      await flushBeforeLeaveRef.current?.();
-    } finally {
+      const saved = await flushBeforeLeaveRef.current?.();
+      if (saved === false) {
+        const confirmed = window.confirm("画布保存失败，离开后未保存的修改将丢失。仍要离开吗？");
+        if (!confirmed) {
+          setLeaving(false);
+          return;
+        }
+      }
+      router.push("/app");
+    } catch {
+      const confirmed = window.confirm("画布保存失败，离开后未保存的修改将丢失。仍要离开吗？");
+      if (!confirmed) {
+        setLeaving(false);
+        return;
+      }
       router.push("/app");
     }
   }
@@ -140,10 +160,9 @@ function BoardEditor({ boardId }: { boardId: string }) {
       return false;
     }
     setFeatures(meta);
-    const [boardResult, edgeResult, shapeResult, taskResult, fileResult, assetResult] = await Promise.all([
+    const [boardResult, canvasResult, taskResult, fileResult, assetResult] = await Promise.all([
       api.getBoard(boardId),
-      api.listEdges(boardId),
-      api.listShapes(boardId),
+      api.getBoardCanvas(boardId),
       meta.aiEnabled ? api.listTasks(boardId) : Promise.resolve([]),
       meta.sourceUploadEnabled ? api.listFiles(boardId) : Promise.resolve([]),
       meta.imageUploadEnabled ? api.listAssets(boardId) : Promise.resolve([])
@@ -152,14 +171,16 @@ function BoardEditor({ boardId }: { boardId: string }) {
     if (seq !== loadSeqRef.current) {
       return false;
     }
-    setBoard(boardResult);
-    setEdges(edgeResult);
-    setShapes(shapeResult);
+    setBoard({ ...boardResult, revision: canvasResult.revision });
+    setEdges(canvasResult.edges);
+    setShapes(canvasResult.shapes);
+    setCanvasElements(canvasResult.elements);
+    setCanvasBindings(canvasResult.bindings);
     setTasks(taskResult);
     setFiles(fileResult);
     setAssets(assetResult);
     return true;
-  }, [boardId, setBoard, setEdges, setShapes, setFiles, setTasks, setAssets]);
+  }, [boardId, setBoard, setEdges, setShapes, setCanvasElements, setCanvasBindings, setFiles, setTasks, setAssets]);
 
   useEffect(() => {
     setLoading(true);
@@ -170,7 +191,7 @@ function BoardEditor({ boardId }: { boardId: string }) {
 
   /**
    * 手动刷新：重新拉取后端数据后递增 canvasRevision。
-   * 删除节点、切换布局等操作仍靠这次完整同步；手动新建节点走 applyShapeDelta 增量路径。
+   * 手动新建/删除/折叠/排序/布局均走增量合并，不触发这里的全量刷新。
    */
   const refreshBoard = useCallback(async () => {
     const applied = await loadAll();
@@ -184,26 +205,39 @@ function BoardEditor({ boardId }: { boardId: string }) {
       if (event.boardId !== boardId) {
         return;
       }
-      setTasks(await api.listTasks(boardId));
-      // 拉取画布三张表的最新数据，供步骤完成/任务收尾时同步到白板
+      const taskResult = await api.listTasks(boardId);
+      setTasks(taskResult);
+      // 拉取规范化画布和资产的最新数据，供步骤完成/任务收尾时同步到白板
       const refreshCanvas = async () => {
-        const [edgeResult, shapeResult, assetResult] = await Promise.all([
-          api.listEdges(boardId),
-          api.listShapes(boardId),
+        const [canvasResult, assetResult] = await Promise.all([
+          api.getBoardCanvas(boardId),
           api.listAssets(boardId)
         ]);
-        setEdges(edgeResult);
-        setShapes(shapeResult);
+        setEdges(canvasResult.edges);
+        setShapes(canvasResult.shapes);
+        setCanvasElements(canvasResult.elements);
+        setCanvasBindings(canvasResult.bindings);
         setAssets(assetResult);
+        // AI 修改同样会递增 revision，必须同步回 store，避免下一次手动编辑带旧版本
+        setBoardRevision(canvasResult.revision);
+        return canvasResult;
       };
       if (event.type === "task.step") {
         // 每一步结束时立即刷新画布，让用户看到该步的真实效果
         if (event.status === "DONE" || event.status === "FAILED") {
-          await refreshCanvas();
+          const canvasResult = await refreshCanvas();
           setCanvasRevision((value) => value + 1);
-          // 清空步骤完成：驱动白板清空 tldraw 中残留的元素
           if (event.status === "DONE" && event.stepType === "CLEAR_CANVAS") {
-            setCanvasClear((value) => value + 1);
+            // 前端回查：只有任务列表确实存在已完成的 CLEAR_CANVAS 步骤，且服务端画布已为空时才清空本地
+            const task = taskResult.find((item) => item.id === event.taskId);
+            const stepConfirmed = task?.steps.some(
+              (step) => step.stepType === "CLEAR_CANVAS" && step.status === "DONE"
+            ) ?? false;
+            const canvasEmpty = canvasResult.shapes.length === 0 && canvasResult.edges.length === 0
+              && canvasResult.elements.length === 0;
+            if (task && (task.type === "CLEAR_CANVAS" || stepConfirmed) && canvasEmpty) {
+              setCanvasClear((value) => value + 1);
+            }
           }
         }
         return;
@@ -211,21 +245,28 @@ function BoardEditor({ boardId }: { boardId: string }) {
       if (event.type === "task.actions" || event.type === "task.done") {
         await refreshCanvas();
         setCanvasRevision((value) => value + 1);
+        if (event.type === "task.done") {
+          setCoverSignal((value) => value + 1);
+        }
         return;
       }
       if (event.type === "task.failed" || event.type === "task.aborted") {
-        // 失败/中断时后端已回退到计划开始前，拉取恢复后的数据并强制白板重载
+        // 失败/中断时后端已回退到计划开始前（并递增 revision），拉取恢复后的数据并强制白板重载
         await refreshCanvas();
+        setReloadKind("rollback");
         setCanvasReload((value) => value + 1);
+        setCoverSignal((value) => value + 1);
       }
     },
-    [boardId, setEdges, setShapes, setTasks, setAssets]
+    [boardId, setBoardRevision, setEdges, setShapes, setCanvasElements, setCanvasBindings, setTasks, setAssets]
   );
 
   const connection = useTaskStream(boardId, onTaskEvent, features.aiEnabled);
 
   async function assist(prompt: string) {
-    const result = await api.assist(boardId, prompt, selection, sessionIdRef.current);
+    // 每次提交携带幂等键：网络重试/重复点击不会创建重复任务
+    const idempotencyKey = crypto.randomUUID();
+    const result = await api.assist(boardId, prompt, selection, sessionIdRef.current, idempotencyKey);
     // 后端每次都会返回会话 id；首次请求后保存，后续多轮复用同一段记忆
     if (result.sessionId) {
       sessionIdRef.current = result.sessionId;
@@ -239,18 +280,26 @@ function BoardEditor({ boardId }: { boardId: string }) {
   }
 
   /**
-   * 切换思维导图排布：后端立即重排，重新拉取节点后由 canvasRevision 同步回 tldraw。
-   * 先取数据再一次性更新状态：提前 setBoard 会让 layoutStyle 先变、shapes/edges 还是旧的，
-   * 白板会拿旧坐标按新类型同步一轮，表现为节点错位。
+   * 切换思维导图排布：后端校验 expectedRevision 后立即重排，返回增量节点供编辑器合并。
    */
-  async function changeLayoutStyle(style: BoardLayoutStyle) {
-    const updated = await api.updateBoardLayout(boardId, style);
-    const [edgeResult, shapeResult] = await Promise.all([api.listEdges(boardId), api.listShapes(boardId)]);
-    setEdges(edgeResult);
-    setShapes(shapeResult);
-    setBoard(updated);
-    setCanvasRevision((value) => value + 1);
+  async function changeLayoutStyle(style: BoardLayoutStyle, expectedRevision: number): Promise<BoardLayoutUpdateResponse> {
+    const result = await api.updateBoardLayout(boardId, style, expectedRevision);
+    setBoard({ ...result.board, revision: result.revision });
+    return result;
   }
+
+  const handleProjectImported = useCallback(async () => {
+    await loadAll();
+    // 无论这次拉取是否被更新的请求取代，都强制编辑器重载以退出导入锁定状态
+    setCanvasReload((value) => value + 1);
+  }, [loadAll]);
+
+  /** 409 冲突：重新拉取服务端最新数据并让编辑器以“冲突模式”重载（不再回写本地旧状态） */
+  const handleConflictReload = useCallback(async () => {
+    setReloadKind("conflict");
+    await loadAll();
+    setCanvasReload((value) => value + 1);
+  }, [loadAll]);
 
   async function abortTask(taskId: string) {
     await api.abortTask(taskId);
@@ -264,6 +313,11 @@ function BoardEditor({ boardId }: { boardId: string }) {
 
   async function deleteFile(fileId: string) {
     await api.deleteFile(boardId, fileId);
+    setFiles(await api.listFiles(boardId));
+  }
+
+  async function reindexFile(fileId: string) {
+    await api.reindexFile(boardId, fileId);
     setFiles(await api.listFiles(boardId));
   }
 
@@ -313,7 +367,12 @@ function BoardEditor({ boardId }: { boardId: string }) {
         <div className="flex items-center gap-3">
           <ThemePicker />
           {features.shareEnabled ? (
-            <GhostButton onClick={() => void share()} title="生成只读分享链接">
+            <GhostButton
+              onClick={() => void share()}
+              title={shareExpiresAt
+                ? `生成只读分享链接（当前链接有效期至 ${new Date(shareExpiresAt).toLocaleString("zh-CN")}）`
+                : "生成只读分享链接"}
+            >
               <Share2 className="h-4 w-4" />
               {shareCopied ? "已复制" : "分享"}
             </GhostButton>
@@ -337,19 +396,30 @@ function BoardEditor({ boardId }: { boardId: string }) {
           boardTitle={board?.title}
           edges={edges}
           shapes={shapes}
+          canvasElements={canvasElements}
+          canvasBindings={canvasBindings}
           assets={assets}
           files={files}
           tasks={tasks}
           connection={connection}
+          boardRevision={board?.revision}
+          hasCover={Boolean(board?.hasCover)}
+          reloadKind={reloadKind}
+          coverSignal={coverSignal}
+          projectMaxImages={features.projectMaxImages}
+          onProjectImported={handleProjectImported}
           canvasRevision={canvasRevision}
           clearSignal={canvasClear}
           reloadSignal={canvasReload}
           onRefresh={refreshBoard}
-          onShapeDelta={applyShapeDelta}
+          onBoardMutation={applyBoardMutation}
+          onRevisionChange={setBoardRevision}
+          onConflict={handleConflictReload}
           onAssist={assist}
           onAbortTask={abortTask}
           onUploadFile={uploadFile}
           onDeleteFile={deleteFile}
+          onReindexFile={reindexFile}
           onSelectionChange={setSelection}
           selectionCount={selection.shapeIds.length}
           layoutStyle={board?.layoutStyle}

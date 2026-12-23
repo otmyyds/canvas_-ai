@@ -50,6 +50,15 @@ public class SourceFile extends BaseEntity {
     @Column(name = "parse_status", nullable = false)
     private FileParseStatus parseStatus = FileParseStatus.PENDING;
 
+    /** 向量化状态：PENDING / VECTORIZING / READY / FAILED */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "vector_status", nullable = false)
+    private VectorStatus vectorStatus = VectorStatus.PENDING;
+
+    /** 最近一次向量化失败原因（成功时清空） */
+    @Column(name = "vector_error", length = 1000)
+    private String vectorError;
+
     protected SourceFile() {
     }
 
@@ -103,5 +112,37 @@ public class SourceFile extends BaseEntity {
     /** 解析失败 */
     public void markParseFailed() {
         this.parseStatus = FileParseStatus.FAILED;
+    }
+
+    public VectorStatus getVectorStatus() {
+        return vectorStatus;
+    }
+
+    public String getVectorError() {
+        return vectorError;
+    }
+
+    /** 开始向量化：清除上次错误原因 */
+    public void markVectorizing() {
+        this.vectorStatus = VectorStatus.VECTORIZING;
+        this.vectorError = null;
+    }
+
+    /** 向量化成功：chunk 已落库可检索 */
+    public void markVectorReady() {
+        this.vectorStatus = VectorStatus.READY;
+        this.vectorError = null;
+    }
+
+    /** 向量化失败：记录错误原因，供前端提示与手动重建 */
+    public void markVectorFailed(String error) {
+        this.vectorStatus = VectorStatus.FAILED;
+        this.vectorError = error == null ? null : (error.length() > 1000 ? error.substring(0, 1000) : error);
+    }
+
+    /** 手动重建：恢复为待处理状态 */
+    public void markVectorPending() {
+        this.vectorStatus = VectorStatus.PENDING;
+        this.vectorError = null;
     }
 }

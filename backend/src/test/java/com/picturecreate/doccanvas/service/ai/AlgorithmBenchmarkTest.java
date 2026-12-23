@@ -1,91 +1,138 @@
 package com.picturecreate.doccanvas.service.ai;
 
-import java.util.ArrayList;
+import static org.assertj.core.api.Assertions.assertThat;
+
 import java.util.Arrays;
-import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
-
-import org.junit.jupiter.api.Test;
-
 import java.util.function.Supplier;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
 
 /**
  * 纯内存算法基准：不连数据库、不起 Spring 上下文，只测布局算法本体。
  *
- * 新版本（main）调用 TidyLogicLayout.layout；老版本（4b43c75）调用 LogicTreeLayout.layout。
- * 两个版本的 GraphLayoutService.SpanningTree 与 layout 签名完全一致，因此本文件可以原样移植。
+ * 覆盖 500 / 1000 / 5000 / 10000 节点，对照三部分：
+ * 1. 逻辑图全量布局（TidyLogicLayout.layout）；
+ * 2. 生成树 / 算法本体 / 全链路拆解；
+ * 3. 新增一个叶子节点时的增量布局（TidyLogicLayout.layoutIncremental）。
  */
+@DisplayName("多规模布局算法拆解与增量基准")
 class AlgorithmBenchmarkTest {
 
-    /** 6 叉 BFS 树，与 LargeLogicBoardBenchmarkTest 的结构保持一致 */
-    private static final int FANOUT = 6;
-    private static final int[] SIZES = {1_000, 10_000};
+    private static final int[] SIZES = { 500, 1_000, 5_000, 10_000 };
     private static final int ROUNDS = 5;
+    private static final int WARMUP_ROUNDS = 2;
 
     @Test
+    @DisplayName("逻辑图全量布局算法本体耗时")
     void benchmarkLayoutOnly() {
         for (int total : SIZES) {
-            CaseData data = build(total);
-            // 预热两轮，避免把 JIT 编译时间算进结果
-            TidyLogicLayout.layout(data.ids, data.tree, data.sizes, data.sideByChild);
-            TidyLogicLayout.layout(data.ids, data.tree, data.sizes, data.sideByChild);
+            LayoutBenchmarkFixtures.Fixture fixture = LayoutBenchmarkFixtures.bfsTree(total);
+            for (int round = 0; round < WARMUP_ROUNDS; round++) {
+                TidyLogicLayout.layout(fixture.nodeIds(), fixture.tree(), fixture.sizes(),
+                        fixture.sideByChild());
+            }
 
             long[] times = new long[ROUNDS];
-            for (int i = 0; i < ROUNDS; i++) {
+            for (int round = 0; round < ROUNDS; round++) {
                 long start = System.nanoTime();
                 Map<String, double[]> positions =
-                        TidyLogicLayout.layout(data.ids, data.tree, data.sizes, data.sideByChild);
-                times[i] = (System.nanoTime() - start) / 1_000_000L;
-                if (positions.size() != total) {
-                    throw new AssertionError("布局输出节点数不符：" + positions.size() + " != " + total);
-                }
+                        TidyLogicLayout.layout(fixture.nodeIds(), fixture.tree(), fixture.sizes(),
+                                fixture.sideByChild());
+                times[round] = (System.nanoTime() - start) / 1_000_000L;
+                assertThat(positions).hasSize(total);
+                assertFinite(positions);
             }
             long[] sorted = times.clone();
             Arrays.sort(sorted);
-            System.out.printf("[新算法 TidyLogicLayout] %5d 节点：中位数 %3d ms，5 次 %s%n",
+            System.out.printf("[算法本体 TidyLogicLayout %5d 节点] 中位=%4d ms，5 次=%s%n",
                     total, sorted[ROUNDS / 2], Arrays.toString(times));
         }
     }
 
-    /** 冷态首轮：不预热，直接测第一次调用，用来对照"首轮很慢"的现象 */
+    /** 把 layoutLogicChart 拆成 spanningTree / 算法本体 / 全链路三段计时 */
     @Test
-    void coldFirstCall() {
-        Fixture fixture = wideFixture(true);
-        long start = System.nanoTime();
-        GraphLayoutService.layoutLogicChart(fixture.nodeIds, fixture.edges, fixture.sizes,
-                fixture.levels, Map.of());
-        long ms = (System.nanoTime() - start) / 1_000_000L;
-        System.out.printf("[冷态首轮 99×100=10000 节点] %d ms（未预热）%n", ms);
-    }
-
-    /** 把 layoutLogicChart 拆成 spanningTree / 算法本体 / 全链路三段计时，结构与 GraphLayoutBenchmarkTest 完全一致 */
-    @Test
+    @DisplayName("生成树、布局本体与全链路耗时拆解")
     void benchmarkPipelineBreakdown() {
-        for (boolean equalWidth : new boolean[] {true, false}) {
-            Fixture fixture = wideFixture(equalWidth);
-            // 预热全链路两轮
-            for (int i = 0; i < 2; i++) {
-                GraphLayoutService.layoutLogicChart(fixture.nodeIds, fixture.edges, fixture.sizes,
-                        fixture.levels, Map.of());
+        for (int total : SIZES) {
+            for (boolean equalWidth : new boolean[] { true, false }) {
+                LayoutBenchmarkFixtures.Fixture fixture = LayoutBenchmarkFixtures.wideTree(total, equalWidth);
+                for (int round = 0; round < WARMUP_ROUNDS; round++) {
+                    GraphLayoutService.layoutLogicChart(fixture.nodeIds(), fixture.edges(),
+                            fixture.sizes(), fixture.levels());
+                }
+
+                long spanning = median(() -> GraphLayoutService.spanningTree(
+                        fixture.nodeIds(), fixture.edges(), fixture.levels()));
+                long layoutOnly = median(() -> TidyLogicLayout.layout(
+                        fixture.nodeIds(), fixture.tree(), fixture.sizes(), Map.of()));
+                long full = median(() -> GraphLayoutService.layoutLogicChart(
+                        fixture.nodeIds(), fixture.edges(), fixture.sizes(), fixture.levels(),
+                        Map.of()));
+                Map<String, double[]> positions = GraphLayoutService.layoutLogicChart(
+                        fixture.nodeIds(), fixture.edges(), fixture.sizes(), fixture.levels(),
+                        Map.of());
+                assertThat(positions).hasSize(total);
+                assertFinite(positions);
+
+                System.out.printf("[拆解 %5d 节点 %s] spanningTree=%d ms，layout=%d ms，全链路=%d ms%n",
+                        total, equalWidth ? "等宽 160×60" : "宽度错开 70~145", spanning, layoutOnly, full);
             }
-            GraphLayoutService.SpanningTree tree =
-                    GraphLayoutService.spanningTree(fixture.nodeIds, fixture.edges, fixture.levels);
-
-            long spanning = median(this, () -> GraphLayoutService.spanningTree(
-                    fixture.nodeIds, fixture.edges, fixture.levels));
-            long layoutOnly = median(this, () -> TidyLogicLayout.layout(
-                    fixture.nodeIds, tree, fixture.sizes, Map.of()));
-            long full = median(this, () -> GraphLayoutService.layoutLogicChart(
-                    fixture.nodeIds, fixture.edges, fixture.sizes, fixture.levels, Map.of()));
-
-            System.out.printf("[拆解 99×100 %s] spanningTree=%d ms，TidyLogicLayout.layout=%d ms，"
-                    + "layoutLogicChart 全链路=%d ms%n",
-                    equalWidth ? "等宽 160×60" : "宽度错开 70~145", spanning, layoutOnly, full);
         }
     }
 
-    private static long median(Object owner, Supplier<?> action) {
+    @Test
+    @DisplayName("新增一个叶子的增量布局耗时")
+    void benchmarkIncremental() {
+        for (int total : SIZES) {
+            LayoutBenchmarkFixtures.Fixture base = LayoutBenchmarkFixtures.bfsTree(total);
+            // 先对原图做一次局部布局，拿到与当前结构一致的缓存状态
+            TidyLogicLayout.IncrementalResult baseResult = TidyLogicLayout.layoutIncremental(
+                    base.nodeIds(), base.tree(), base.sizes(), base.sideByChild(), null);
+            assertThat(baseResult.positions()).hasSize(total);
+
+            LayoutBenchmarkFixtures.Fixture updated = LayoutBenchmarkFixtures.withExtraLeaf(base);
+            for (int round = 0; round < WARMUP_ROUNDS; round++) {
+                incremental(updated, baseResult.state());
+            }
+
+            long[] times = new long[ROUNDS];
+            for (int round = 0; round < ROUNDS; round++) {
+                long start = System.nanoTime();
+                TidyLogicLayout.IncrementalResult result = incremental(updated, baseResult.state());
+                times[round] = (System.nanoTime() - start) / 1_000_000L;
+                assertThat(result.positions()).hasSize(total + 1);
+                assertFinite(result.positions());
+            }
+            long[] sorted = times.clone();
+            Arrays.sort(sorted);
+            System.out.printf("[增量布局 +1 叶子 %5d→%d 节点] 中位=%4d ms，5 次=%s%n",
+                    total, total + 1, sorted[ROUNDS / 2], Arrays.toString(times));
+        }
+    }
+
+    /** 冷态首轮：不预热，直接测第一次调用，用来对照冷启动耗时 */
+    @Test
+    @DisplayName("冷态首轮 10000 节点全链路耗时")
+    void coldFirstCall() {
+        LayoutBenchmarkFixtures.Fixture fixture = LayoutBenchmarkFixtures.bfsTree(10_000);
+        long start = System.nanoTime();
+        Map<String, double[]> positions = GraphLayoutService.layoutLogicChart(
+                fixture.nodeIds(), fixture.edges(), fixture.sizes(), fixture.levels(), fixture.sideByChild());
+        long ms = (System.nanoTime() - start) / 1_000_000L;
+        assertThat(positions).hasSize(10_000);
+        assertFinite(positions);
+        System.out.printf("[冷态首轮 10000 节点] %d ms（未预热）%n", ms);
+    }
+
+    private static TidyLogicLayout.IncrementalResult incremental(LayoutBenchmarkFixtures.Fixture fixture,
+            TidyLogicLayout.LayoutState previous) {
+        return TidyLogicLayout.layoutIncremental(fixture.nodeIds(), fixture.tree(), fixture.sizes(),
+                fixture.sideByChild(), previous);
+    }
+
+    private static long median(Supplier<?> action) {
         long[] samples = new long[3];
         for (int i = 0; i < samples.length; i++) {
             long start = System.nanoTime();
@@ -96,73 +143,10 @@ class AlgorithmBenchmarkTest {
         return samples[1];
     }
 
-    private record Fixture(List<String> nodeIds, List<String[]> edges, Map<String, double[]> sizes,
-            Map<String, Integer> levels) {
-    }
-
-    /** 与 GraphLayoutBenchmarkTest 完全一致的 99 分支 × 100 叶子结构 */
-    private static Fixture wideFixture(boolean equalWidth) {
-        final int total = 10_000;
-        final int branchCount = 99;
-        final int leavesPerBranch = 100;
-        List<String> nodeIds = new ArrayList<>(total);
-        Map<String, Integer> levels = new LinkedHashMap<>(total);
-        Map<String, double[]> sizes = new LinkedHashMap<>(total);
-        for (int n = 1; n <= total; n++) {
-            String id = Integer.toString(n);
-            nodeIds.add(id);
-            levels.put(id, n == 1 ? 0 : (n <= 100 ? 1 : 2));
-            // 等宽用于对照 GraphLayoutBenchmarkTest；错开用于暴露轮廓分段差异
-            sizes.put(id, new double[] {equalWidth ? 160 : (70 + (n % 6) * 15), 60});
-        }
-        List<String[]> edges = new ArrayList<>(total - 1);
-        for (int b = 0; b < branchCount; b++) {
-            int branch = 2 + b;
-            edges.add(new String[] {"1", Integer.toString(branch)});
-            int firstLeaf = 101 + b * leavesPerBranch;
-            for (int leaf = 0; leaf < leavesPerBranch; leaf++) {
-                edges.add(new String[] {Integer.toString(branch), Integer.toString(firstLeaf + leaf)});
-            }
-        }
-        return new Fixture(nodeIds, edges, sizes, levels);
-    }
-
-    private record CaseData(List<String> ids, GraphLayoutService.SpanningTree tree,
-            Map<String, double[]> sizes, Map<String, String> sideByChild) {
-    }
-
-    /** 6 叉 BFS 树，父节点下标一定小于子节点下标 */
-    private static CaseData build(int total) {
-        List<String> ids = new ArrayList<>(total);
-        Map<String, List<String>> children = new LinkedHashMap<>();
-        Map<String, double[]> sizes = new LinkedHashMap<>();
-        Map<String, String> sideByChild = new LinkedHashMap<>();
-
-        int cursor = 1;
-        for (int parent = 0; parent < total && cursor < total; parent++) {
-            List<String> kids = new ArrayList<>();
-            for (int k = 0; k < FANOUT && cursor < total; k++, cursor++) {
-                kids.add(String.valueOf(cursor));
-            }
-            if (!kids.isEmpty()) {
-                children.put(String.valueOf(parent), kids);
-            }
-        }
-
-        for (int i = 0; i < total; i++) {
-            String id = String.valueOf(i);
-            ids.add(id);
-            // 宽度 60~140、高度 40~64，模拟真实节点尺寸差异
-            sizes.put(id, new double[] {60 + (i % 5) * 20, 40 + (i % 3) * 12});
-            children.putIfAbsent(id, new ArrayList<>());
-        }
-        // 一级分支指定左右侧：前 3 个 RIGHT，后 3 个 LEFT
-        for (int i = 1; i <= FANOUT && i < total; i++) {
-            sideByChild.put(String.valueOf(i), i <= FANOUT / 2 ? "RIGHT" : "LEFT");
-        }
-
-        GraphLayoutService.SpanningTree tree =
-                new GraphLayoutService.SpanningTree(List.of("0"), children);
-        return new CaseData(ids, tree, sizes, sideByChild);
+    private static void assertFinite(Map<String, double[]> positions) {
+        assertThat(positions.values()).allSatisfy(point -> {
+            assertThat(Double.isFinite(point[0])).isTrue();
+            assertThat(Double.isFinite(point[1])).isTrue();
+        });
     }
 }

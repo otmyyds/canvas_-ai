@@ -1,9 +1,22 @@
 server:
   port: ${SERVER_PORT:8080}
+  # 优雅停机：停止接收新请求并等待在途请求处理完成
+  shutdown: graceful
+  compression:
+    enabled: true
+    mime-types: application/json,application/javascript,text/css,text/html,text/plain
+    min-response-size: 1024
 
 spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
   application:
     name: doc-canvas
+  servlet:
+    multipart:
+      # 资料文件/项目图片上传上限；lite profile 会覆盖为 5MB/6MB
+      max-file-size: 20MB
+      max-request-size: 25MB
   datasource:
     url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:doc_canvas}
     username: ${POSTGRES_USER:doc_canvas}
@@ -43,21 +56,13 @@ spring:
       chat:
         options:
           model: ${AI_MODEL_PLANNER:qwen-plus}
-      embedding:
-        options:
-          model: ${EMBEDDING_MODEL:text-embedding-v3}
-    # 独立 embedding 配置（走百炼 / OpenAI 兼容 / 阿里 DashScope）
-    embedding:
-      api-key: ${BAILIAN_API_TOKEN:${GPT_API_KEY:${OPENAI_API_KEY:}}}
-      base-url: ${EMBEDDING_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
-      model: ${EMBEDDING_MODEL:text-embedding-v3}
-      dimensions: ${EMBEDDING_DIMENSIONS:1024}
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        # 不暴露 metrics：prometheus 未接入时向登录用户开放指标没有收益
+        include: health,info
 
 app:
   version: ${APP_VERSION:1.0.0}
@@ -67,8 +72,17 @@ app:
     source-upload-enabled: ${SOURCE_UPLOAD_ENABLED:true}
     image-upload-enabled: ${IMAGE_UPLOAD_ENABLED:true}
     share-enabled: ${SHARE_ENABLED:true}
-    registration-enabled: ${REGISTRATION_ENABLED:true}
+    # 默认关闭注册：需要开放注册时显式设置 REGISTRATION_ENABLED=true
+    registration-enabled: ${REGISTRATION_ENABLED:false}
     setup-enabled: ${SETUP_ENABLED:false}
+  # 项目文件 .doccanvas.json 导出/导入限制
+  export:
+    project-max-images: ${PROJECT_JSON_MAX_IMAGES:10}
+    project-max-bytes: ${PROJECT_JSON_MAX_BYTES:83886080}
+    project-max-image-bytes: ${PROJECT_JSON_MAX_IMAGE_BYTES:5242880}
+  # 分享链接默认有效期（天），到期自动失效
+  share:
+    ttl-days: ${SHARE_TTL_DAYS:7}
   # 本地数据目录：SQLite、图片、封面、备份和日志都放在这里
   data-dir: ${DOC_CANVAS_DATA_DIR:./data}
   db:
@@ -116,6 +130,9 @@ app:
       per-board-write-concurrency: ${AI_TASK_PER_BOARD_WRITE_CONCURRENCY:1}
       # 多用户并发：每个实例启动的消费者循环数；任务仍受每用户/每画布并发限制
       consumer-concurrency: ${AI_TASK_CONSUMER_CONCURRENCY:4}
+      # 任务锁有效期：需大于单次最长外部调用，worker 存活时由独立心跳每 15 秒续约
+      lock-ttl-seconds: ${AI_TASK_LOCK_TTL_SECONDS:450}
+      heartbeat-interval-ms: ${AI_TASK_HEARTBEAT_INTERVAL_MS:15000}
     agent:
       # 单次运行上限
       max-steps: ${AI_AGENT_MAX_STEPS:20}
@@ -158,17 +175,25 @@ app:
     quota:
       daily-tokens-per-user: ${AI_QUOTA_DAILY_TOKENS_PER_USER:200000}
       daily-tasks-per-user: ${AI_QUOTA_DAILY_TASKS_PER_USER:30}
+      # 全站每日预算熔断（0 表示不限制）
+      daily-global-tasks: ${AI_QUOTA_DAILY_GLOBAL_TASKS:300}
+      daily-global-tokens: ${AI_QUOTA_DAILY_GLOBAL_TOKENS:3000000}
+    # 独立 embedding 配置（阿里百炼 text-embedding-v3，输出 1024 维）
+    # 修改 dimensions 或模型后需同步调整向量列维度/重建 HNSW 索引，并在资料面板执行重建索引
+    embedding:
+      api-key: ${BAILIAN_API_TOKEN:${GPT_API_KEY:${OPENAI_API_KEY:}}}
+      base-url: ${EMBEDDING_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+      model: ${EMBEDDING_MODEL:text-embedding-v3}
+      dimensions: ${EMBEDDING_DIMENSIONS:1024}
+    rag:
+      # 向量检索余弦相似度下限（0~1），低于阈值的片段不返回
+      min-similarity: ${AI_RAG_MIN_SIMILARITY:0.2}
   rustfs:
     endpoint: ${RUSTFS_ENDPOINT:http://localhost:9000}
     access-key: ${RUSTFS_ACCESS_KEY:rustfsadmin}
     secret-key: ${RUSTFS_SECRET_KEY:rustfsadmin}
     bucket: ${RUSTFS_BUCKET:doc-canvas}
     region: ${RUSTFS_REGION:us-east-1}
-  # 向量 embedding 提供方（阿里百炼 text-embedding-v3，输出 1024 维）
-  embedding:
-    api-key: ${BAILIAN_API_TOKEN:}
-    base-url: ${EMBEDDING_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
-    model: ${EMBEDDING_MODEL:text-embedding-v3}
 
 logging:
   level:

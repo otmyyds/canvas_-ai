@@ -154,8 +154,8 @@ public class LlmGateway {
         if (request.temperature() != null) {
             options.temperature(request.temperature());
         }
-        // 完整打印本次请求：排查提示词问题时，日志必须是唯一可信来源
-        log.info("""
+        // 完整请求只写 DEBUG：默认 INFO 日志不落提示词内容，排查时临时打开 DEBUG
+        log.debug("""
                 ===== 模型请求 =====
                 操作: {} | 模型: {} | 温度: {} | 工具: {}
                 ----- system prompt -----
@@ -225,8 +225,8 @@ public class LlmGateway {
         if (degraded) {
             meterRegistry.counter("ai.llm.degraded", "operation", tag, "model", model).increment();
         }
-        // 完整打印本次响应；工具循环的每一轮都会各打一次，便于还原模型实际看到了什么
-        log.info("""
+        // 完整响应只写 DEBUG：默认 INFO 日志不落模型输出与提示词
+        log.debug("""
                 ===== 模型响应 =====
                 操作: {} | 模型: {} | 耗时: {}ms |
                 用量: prompt={} completion={} | 结束原因: {}

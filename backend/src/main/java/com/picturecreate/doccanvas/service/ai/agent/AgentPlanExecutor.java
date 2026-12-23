@@ -2,6 +2,7 @@ package com.picturecreate.doccanvas.service.ai.agent;
 
 import org.springframework.context.annotation.Profile;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -20,21 +21,28 @@ import com.picturecreate.doccanvas.domain.AgentRun;
 import com.picturecreate.doccanvas.domain.AgentRunStatus;
 import com.picturecreate.doccanvas.domain.AgentStepType;
 import com.picturecreate.doccanvas.domain.AiTask;
+import com.picturecreate.doccanvas.domain.AiTaskStatus;
 import com.picturecreate.doccanvas.domain.AiTaskStep;
 import com.picturecreate.doccanvas.domain.AiTaskStepStatus;
 import com.picturecreate.doccanvas.domain.AiTaskType;
 import com.picturecreate.doccanvas.domain.Asset;
+import com.picturecreate.doccanvas.domain.Board;
+import com.picturecreate.doccanvas.domain.BoardCanvasBinding;
+import com.picturecreate.doccanvas.domain.BoardCanvasElement;
 import com.picturecreate.doccanvas.domain.BoardEdge;
 import com.picturecreate.doccanvas.domain.Shape;
 import com.picturecreate.doccanvas.repository.AiTaskRepository;
 import com.picturecreate.doccanvas.repository.AiTaskStepRepository;
 import com.picturecreate.doccanvas.repository.AssetRepository;
+import com.picturecreate.doccanvas.repository.BoardCanvasBindingRepository;
+import com.picturecreate.doccanvas.repository.BoardCanvasElementRepository;
 import com.picturecreate.doccanvas.repository.BoardEdgeRepository;
-import com.picturecreate.doccanvas.repository.BoardSnapshotRepository;
 import com.picturecreate.doccanvas.repository.ShapeRepository;
 import com.picturecreate.doccanvas.service.AiTaskCancellation;
 import com.picturecreate.doccanvas.service.AssetService;
 import com.picturecreate.doccanvas.service.BoardCheckpointService;
+import com.picturecreate.doccanvas.service.BoardRevisionService;
+import com.picturecreate.doccanvas.service.BoardService;
 import com.picturecreate.doccanvas.service.CurrentUser;
 import com.picturecreate.doccanvas.service.TaskEventPublisher;
 import com.picturecreate.doccanvas.service.ai.ApplyReport;
@@ -67,7 +75,6 @@ public class AgentPlanExecutor {
     private final ShapeRepository shapeRepository;
     private final BoardEdgeRepository edgeRepository;
     private final AssetRepository assetRepository;
-    private final BoardSnapshotRepository snapshotRepository;
     private final BoardCheckpointService checkpointService;
     private final AgentRuntime agentRuntime;
     private final BranchDelegator branchDelegator;
@@ -82,22 +89,34 @@ public class AgentPlanExecutor {
     private final AiTaskCancellation cancellation;
     private final TransactionTemplate transactionTemplate;
     private final AppProperties properties;
+    private final BoardService boardService;
+    private final BoardRevisionService revisionService;
+    private final BoardCanvasElementRepository elementRepository;
+    private final BoardCanvasBindingRepository bindingRepository;
+
+    /** 允许进度更新/重启收尾的活跃状态 */
+    private static final List<AiTaskStatus> ACTIVE_STATUSES = List.of(AiTaskStatus.QUEUED, AiTaskStatus.RUNNING,
+            AiTaskStatus.ABORTING);
+    /** 心跳可续约的状态 */
+    private static final List<AiTaskStatus> PROGRESS_STATUSES = List.of(AiTaskStatus.RUNNING,
+            AiTaskStatus.ABORTING);
 
     public AgentPlanExecutor(AiTaskRepository taskRepository, AiTaskStepRepository stepRepository,
             ShapeRepository shapeRepository, BoardEdgeRepository edgeRepository,
-            AssetRepository assetRepository, BoardSnapshotRepository snapshotRepository,
+            AssetRepository assetRepository,
             BoardCheckpointService checkpointService, AgentRuntime agentRuntime, BranchDelegator branchDelegator,
             MapCriticAgent criticAgent, AgentRunRecorder recorder, AgentSessionService sessionService,
             SkillLoader skillLoader,
             BoardActionApplier actionApplier, AssetService assetService,
             ImageGenerationService imageGenerationService, TaskEventPublisher eventPublisher,
-            AiTaskCancellation cancellation, TransactionTemplate transactionTemplate, AppProperties properties) {
+            AiTaskCancellation cancellation, TransactionTemplate transactionTemplate, AppProperties properties,
+            BoardService boardService, BoardRevisionService revisionService,
+            BoardCanvasElementRepository elementRepository, BoardCanvasBindingRepository bindingRepository) {
         this.taskRepository = taskRepository;
         this.stepRepository = stepRepository;
         this.shapeRepository = shapeRepository;
         this.edgeRepository = edgeRepository;
         this.assetRepository = assetRepository;
-        this.snapshotRepository = snapshotRepository;
         this.checkpointService = checkpointService;
         this.agentRuntime = agentRuntime;
         this.branchDelegator = branchDelegator;
@@ -112,13 +131,18 @@ public class AgentPlanExecutor {
         this.cancellation = cancellation;
         this.transactionTemplate = transactionTemplate;
         this.properties = properties;
+        this.boardService = boardService;
+        this.revisionService = revisionService;
+        this.elementRepository = elementRepository;
+        this.bindingRepository = bindingRepository;
     }
 
     /** 执行一个计划任务；异常在此统一收口 */
-    public void execute(AiTask task, CurrentUser user, List<String> selectedShapeIds, UUID sessionId) {
+    public void execute(AiTask task, CurrentUser user, List<String> selectedShapeIds, UUID sessionId,
+            String workerId) {
         List<AiTaskStep> steps = stepRepository.findByTaskIdOrderBySeqAsc(task.getId());
         if (steps.isEmpty()) {
-            finishWithoutCheckpoint(task, "计划没有可执行的步骤", sessionId);
+            finishWithoutCheckpoint(task, "计划没有可执行的步骤", sessionId, workerId);
             return;
         }
         // 在执行任务前保存画布原来的信息便于恢复
@@ -127,7 +151,7 @@ public class AgentPlanExecutor {
         } catch (RuntimeException exception) {
             log.error("保存画布检查点失败，计划未执行：taskId={} error={}", task.getId(), exception.getMessage(),
                     exception);
-            finishWithoutCheckpoint(task, "保存画布检查点失败：" + message(exception), sessionId);
+            finishWithoutCheckpoint(task, "保存画布检查点失败：" + message(exception), sessionId, workerId);
             return;
         }
         // 记录总步数
@@ -141,7 +165,7 @@ public class AgentPlanExecutor {
                 config.maxDurationSeconds(), config.maxTotalTokens(),
                 () -> cancellation.assertNotCancelled(task.getId()),
                 (progressMessage, percent) -> reportProgress(task, activeIndex.get(), total, percent,
-                        progressMessage));
+                        progressMessage, workerId));
         List<String> pendingPurgeKeys = new ArrayList<>();
         List<String> createdAssetKeys = new ArrayList<>();
         // 新建节点信息汇总进会话摘要，下一轮才能按“第 N 个分支”定位到真实节点
@@ -155,15 +179,15 @@ public class AgentPlanExecutor {
                 activeIndex.set(index);
                 runtime.beginStep();
                 runtime.check();
-                startStep(task, active, index, total);
+                startStep(task, active, index, total, workerId);
                 executeStep(task, user, active, index, total, runtime, selectedShapeIds, pendingPurgeKeys,
-                        createdAssetKeys, sessionId, sessionContext, createdNodes);
+                        createdAssetKeys, sessionId, sessionContext, createdNodes, workerId);
             }
-            finishSucceeded(task, steps, pendingPurgeKeys, sessionId, createdNodes);
+            finishSucceeded(task, steps, pendingPurgeKeys, sessionId, createdNodes, workerId);
         } catch (TaskAbortedException exception) {
-            handleAborted(task, active, createdAssetKeys, sessionId);
+            handleAborted(task, active, createdAssetKeys, sessionId, workerId);
         } catch (Exception exception) {
-            handleFailed(task, active, exception, createdAssetKeys, sessionId);
+            handleFailed(task, active, exception, createdAssetKeys, sessionId, workerId);
         }
     }
 
@@ -171,7 +195,7 @@ public class AgentPlanExecutor {
     private void executeStep(AiTask task, CurrentUser user, AiTaskStep step, int index, int total,
             TaskRuntime runtime, List<String> selectedShapeIds, List<String> pendingPurgeKeys,
             List<String> createdAssetKeys, UUID sessionId, String sessionContext,
-            List<ApplyReport.CreatedShape> createdNodes) {
+            List<ApplyReport.CreatedShape> createdNodes, String workerId) {
         AiTaskType type = step.getStepType();
         if (type == null) {
             throw new IllegalStateException("步骤缺少类型：" + step.getSeq());
@@ -185,13 +209,13 @@ public class AgentPlanExecutor {
                 sessionId, runId, step.getSeq(), type, step.getTitle());
         try {
             switch (type) {
-                case CLEAR_CANVAS -> executeClear(task, step, planProgress, pendingPurgeKeys);
-                case GENERATE_IMAGE -> executeImage(task, step, planProgress, createdAssetKeys);
-                case CANVAS_STRUCTURE -> executeLayout(task, step, planProgress);
+                case CLEAR_CANVAS -> executeClear(task, step, planProgress, pendingPurgeKeys, workerId);
+                case GENERATE_IMAGE -> executeImage(task, step, planProgress, createdAssetKeys, workerId);
+                case CANVAS_STRUCTURE -> executeLayout(task, step, planProgress, workerId);
                 case GENERATE_MINDMAP, GENERATE_FLOWCHART, DOCUMENT_SUMMARY, STUDY_PLAN,
                         PRODUCT_REQUIREMENT, EDIT_ELEMENT -> {
                     ApplyReport report = executeGeneration(task, user, step, planProgress, runtime,
-                            selectedShapeIds, runId, sessionId, sessionContext);
+                            selectedShapeIds, runId, sessionId, sessionContext, workerId);
                     createdNodes.addAll(report.createdNodes());
                 }
                 case AGENT_PLAN -> throw new IllegalStateException("步骤不能是 AGENT_PLAN");
@@ -221,7 +245,7 @@ public class AgentPlanExecutor {
     /** 生成类步骤：生成动作，校验、布局、落库与步骤完成放在同一事务 */
     private ApplyReport executeGeneration(AiTask task, CurrentUser user, AiTaskStep step, int planProgress,
             TaskRuntime runtime, List<String> selectedShapeIds, UUID runId, UUID sessionId,
-            String sessionContext) {
+            String sessionContext, String workerId) {
         AiTaskType stepType = step.getStepType();
         SkillDefinition skill = skillLoader.findForTask(stepType.name()).orElse(null);
         String prompt = "总目标：" + task.getPrompt() + "\n本步要求：" + step.getBrief();
@@ -235,7 +259,8 @@ public class AgentPlanExecutor {
         // 统计画布节点数
         int shapesBefore = countShapes(task.getBoardId()); // 生成前节点数
         int edgesBefore = countEdges(task.getBoardId()); // 生成前连线数
-        ApplyReport report = applyGenerationStep(task, step, reviewed.actions(), planProgress, reviewed.note());
+        ApplyReport report = applyGenerationStep(task, step, reviewed.actions(), planProgress, reviewed.note(),
+                workerId);
         // 统计画布节点数
         int shapesAfter = countShapes(task.getBoardId()); // 生成后节点数
         int edgesAfter = countEdges(task.getBoardId()); // 生成后连线数
@@ -300,7 +325,7 @@ public class AgentPlanExecutor {
         AgentExecutionContext repairContext = new AgentExecutionContext(context.taskId(), context.boardId(),
                 context.user(), context.sessionId(), context.runId(), context.role(), stepType,
                 context.prompt() + result.renderForRepair(), context.selectedShapeIds(), runtime,
-                context.sessionContext());
+                context.sessionContext(), context.idempotencyKey());
         List<BoardAction> repaired = generateActions(repairContext, stepType, skill);
         log.info("语义审查后已修正一轮：taskId={} 问题数={} 高优先级={}", task.getId(), result.issues().size(),
                 result.issues().stream().filter(issue -> issue.severity() == CriticIssue.Severity.HIGH).count());
@@ -308,7 +333,7 @@ public class AgentPlanExecutor {
     }
 
     private ApplyReport applyGenerationStep(AiTask task, AiTaskStep step, List<BoardAction> actions,
-            int planProgress, String note) {
+            int planProgress, String note, String workerId) {
         return transactionTemplate.execute(status -> {
             cancellation.assertNotCancelled(task.getId());
             String error = BoardActionValidator.validate(actions, properties.ai().agent().maxNodesPerTask());
@@ -324,7 +349,7 @@ public class AgentPlanExecutor {
             }
             step.done(note == null ? describe(report) : describe(report) + note);
             stepRepository.save(step);
-            updateTaskProgress(task.getId(), planProgress, "步骤 " + step.getSeq() + " 完成：" + step.getTitle());
+            updateTaskProgress(task.getId(), workerId, planProgress, "步骤 " + step.getSeq() + " 完成：" + step.getTitle());
             return report;
         });
     }
@@ -333,42 +358,57 @@ public class AgentPlanExecutor {
     private record ReviewedActions(List<BoardAction> actions, String note) {
     }
 
-    /** 清空步骤：三张表同一事务删除，资产对象延后到计划成功后清理 */
-    private void executeClear(AiTask task, AiTaskStep step, int planProgress, List<String> pendingPurgeKeys) {
+    /** 清空步骤：五张表同一事务删除并递增 revision，资产对象延后到计划成功后清理 */
+    private void executeClear(AiTask task, AiTaskStep step, int planProgress, List<String> pendingPurgeKeys,
+            String workerId) {
         transactionTemplate.executeWithoutResult(status -> {
             cancellation.assertNotCancelled(task.getId());
-            List<Shape> shapes = shapeRepository.findByBoardIdOrderByCreatedAtAsc(task.getBoardId());
-            List<BoardEdge> edges = edgeRepository.findByBoardIdOrderBySortOrderAscCreatedAtAsc(task.getBoardId());
-            shapeRepository.deleteByBoardId(task.getBoardId());
-            edgeRepository.deleteByBoardId(task.getBoardId());
-            snapshotRepository.deleteByBoardId(task.getBoardId());
-            List<String> keys = assetService.deleteAllRecords(task.getBoardId(), task.getOwnerId());
+            UUID boardId = task.getBoardId();
+            Board board = boardService.lockOwned(boardId, task.getOwnerId());
+            List<Shape> shapes = shapeRepository.findByBoardIdOrderByCreatedAtAsc(boardId);
+            List<BoardEdge> edges = edgeRepository.findByBoardIdOrderBySortOrderAscCreatedAtAsc(boardId);
+            List<BoardCanvasElement> elements = elementRepository.findByBoardIdOrderByCreatedAtAsc(boardId);
+            List<BoardCanvasBinding> bindings = bindingRepository.findByBoardIdOrderByCreatedAtAsc(boardId);
+            shapeRepository.deleteByBoardId(boardId);
+            edgeRepository.deleteByBoardId(boardId);
+            elementRepository.deleteByBoardId(boardId);
+            bindingRepository.deleteByBoardId(boardId);
+            List<String> keys = assetService.deleteAllRecords(boardId, task.getOwnerId());
             pendingPurgeKeys.addAll(keys);
-            step.done("删除 " + shapes.size() + " 个节点、" + edges.size() + " 条连线、" + keys.size() + " 张图片");
+            revisionService.bump(board);
+            step.done("删除 " + shapes.size() + " 个节点、" + edges.size() + " 条连线、" + elements.size()
+                    + " 个自由元素、" + bindings.size() + " 个绑定、" + keys.size() + " 张图片");
             stepRepository.save(step);
-            updateTaskProgress(task.getId(), planProgress, "步骤 " + step.getSeq() + " 完成：" + step.getTitle());
+            updateTaskProgress(task.getId(), workerId, planProgress, "步骤 " + step.getSeq() + " 完成：" + step.getTitle());
         });
-        if (!shapeRepository.findByBoardIdOrderByCreatedAtAsc(task.getBoardId()).isEmpty()) {
+        UUID boardId = task.getBoardId();
+        if (!shapeRepository.findByBoardIdOrderByCreatedAtAsc(boardId).isEmpty()) {
             throw new IllegalStateException("清空后画布仍有节点");
         }
-        if (!edgeRepository.findByBoardIdOrderBySortOrderAscCreatedAtAsc(task.getBoardId()).isEmpty()) {
+        if (!edgeRepository.findByBoardIdOrderBySortOrderAscCreatedAtAsc(boardId).isEmpty()) {
             throw new IllegalStateException("清空后画布仍有连线");
         }
-        if (!assetRepository.findByBoardIdAndOwnerIdOrderByCreatedAtAsc(task.getBoardId(), task.getOwnerId())
-                .isEmpty()) {
+        if (!elementRepository.findByBoardIdOrderByCreatedAtAsc(boardId).isEmpty()) {
+            throw new IllegalStateException("清空后画布仍有自由元素");
+        }
+        if (!bindingRepository.findByBoardIdOrderByCreatedAtAsc(boardId).isEmpty()) {
+            throw new IllegalStateException("清空后画布仍有自由绑定");
+        }
+        if (!assetRepository.findByBoardIdAndOwnerIdOrderByCreatedAtAsc(boardId, task.getOwnerId()).isEmpty()) {
             throw new IllegalStateException("清空后画布仍有图片资产");
         }
     }
 
     /** 文生图步骤：生成图片并落资产记录，随后确认记录可查 */
-    private void executeImage(AiTask task, AiTaskStep step, int planProgress, List<String> createdAssetKeys) {
+    private void executeImage(AiTask task, AiTaskStep step, int planProgress, List<String> createdAssetKeys,
+            String workerId) {
         byte[] imageBytes = imageGenerationService.generate(step.getBrief());
         Asset asset = assetService.createImageAsset(task.getBoardId(), task.getOwnerId(), task.getId(), imageBytes);
         createdAssetKeys.add(asset.getStorageKey());
         transactionTemplate.executeWithoutResult(status -> {
             step.done("已生成 1 张图片");
             stepRepository.save(step);
-            updateTaskProgress(task.getId(), planProgress, "步骤 " + step.getSeq() + " 完成：" + step.getTitle());
+            updateTaskProgress(task.getId(), workerId, planProgress, "步骤 " + step.getSeq() + " 完成：" + step.getTitle());
         });
         if (assetRepository.findById(asset.getId()).isEmpty()) {
             throw new IllegalStateException("图片资产未落库");
@@ -376,14 +416,14 @@ public class AgentPlanExecutor {
     }
 
     /** 整理步骤：只调整已有节点坐标，节点数量必须保持不变 */
-    private void executeLayout(AiTask task, AiTaskStep step, int planProgress) {
+    private void executeLayout(AiTask task, AiTaskStep step, int planProgress, String workerId) {
         int before = countShapes(task.getBoardId());
         transactionTemplate.executeWithoutResult(status -> {
             cancellation.assertNotCancelled(task.getId());
             actionApplier.layoutExistingBoard(task.getBoardId());
             step.done("已重新整理 " + before + " 个节点");
             stepRepository.save(step);
-            updateTaskProgress(task.getId(), planProgress, "步骤 " + step.getSeq() + " 完成：" + step.getTitle());
+            updateTaskProgress(task.getId(), workerId, planProgress, "步骤 " + step.getSeq() + " 完成：" + step.getTitle());
         });
         int after = countShapes(task.getBoardId());
         if (after != before) {
@@ -391,14 +431,24 @@ public class AgentPlanExecutor {
         }
     }
 
-    /** 计划成功：标记任务成功，再清理清空步骤留下的资产对象并删除检查点 */
+    /** 计划成功：条件迁移到 SUCCEEDED，再清理清空步骤留下的资产对象并删除检查点 */
     private void finishSucceeded(AiTask task, List<AiTaskStep> steps, List<String> pendingPurgeKeys,
-            UUID sessionId, List<ApplyReport.CreatedShape> createdNodes) {
+            UUID sessionId, List<ApplyReport.CreatedShape> createdNodes, String workerId) {
+        String resultJson = "{\"mode\":\"plan\",\"stepCount\":" + steps.size() + "}";
         transactionTemplate.executeWithoutResult(status -> {
             cancellation.assertNotCancelled(task.getId());
-            AiTask current = taskRepository.findById(task.getId()).orElseThrow();
-            current.markSucceeded("{\"mode\":\"plan\",\"stepCount\":" + steps.size() + "}");
-            taskRepository.save(current);
+            int updated = taskRepository.markSucceededByWorker(task.getId(), workerId, AiTaskStatus.SUCCEEDED,
+                    AiTaskStatus.RUNNING, resultJson, Instant.now());
+            if (updated == 0) {
+                AiTask current = taskRepository.findById(task.getId()).orElse(null);
+                if (current != null && (current.isAbortRequested()
+                        || current.getStatus() == AiTaskStatus.ABORTING
+                        || current.getStatus() == AiTaskStatus.ABORTED)) {
+                    // 用户中断在收尾瞬间到达：交给中断收尾流程回退检查点
+                    throw new TaskAbortedException();
+                }
+                throw new IllegalStateException("任务状态已变化，无法标记成功");
+            }
         });
         log.info("计划执行成功：taskId={} 步骤数={}", task.getId(), steps.size());
         // 先写会话摘要再推送 done：客户端收到 done 后立刻追问时，上一轮结果已经在上下文里
@@ -409,66 +459,69 @@ public class AgentPlanExecutor {
         deleteCheckpointQuietly(task.getId());
     }
 
-    /** 计划失败：先回退画布，再落步骤与任务终态，最后推送事件 */
+    /** 计划失败：先回退画布，再落步骤与任务终态，最后推送事件；回退失败保留检查点 */
     private void handleFailed(AiTask task, AiTaskStep active, Exception exception, List<String> createdAssetKeys,
-            UUID sessionId) {
+            UUID sessionId, String workerId) {
         String errorMessage = truncate(message(exception));
         String restoreError = restoreQuietly(task);
         boolean restored = restoreError == null;
         String taskError = restored ? errorMessage
                 : "画布回退失败：" + restoreError + "；原始错误：" + errorMessage;
         List<AiTaskStep> touched = finishSteps(task, active, AiTaskStepStatus.FAILED, errorMessage);
-        transactionTemplate.executeWithoutResult(status -> {
-            AiTask current = taskRepository.findById(task.getId()).orElseThrow();
-            current.markFailed(taskError);
-            taskRepository.save(current);
-        });
-        log.error("计划执行失败：taskId={} 回退={} 错误={}", task.getId(), restored ? "成功" : "失败", errorMessage,
-                exception);
-        appendSummaryQuietly(sessionId,
-                "计划执行失败（任务 " + task.getId() + "）：" + taskError + "。画布已回退到计划开始前。",
-                task.getId());
-        touched.forEach(step -> publishStep(task, step));
-        eventPublisher.publishQuietly(task.getBoardId(), task.getId(),
-                TaskEvent.failed(task.getId(), task.getBoardId(), taskError));
-        if (restored) {
-            assetService.purgeObjectsNow(createdAssetKeys);
+        Integer updated = transactionTemplate.execute(status -> taskRepository.markFailedByWorker(task.getId(),
+                workerId, AiTaskStatus.FAILED, ACTIVE_STATUSES, truncate(taskError), Instant.now()));
+        boolean settled = updated != null && updated > 0;
+        log.error("计划执行失败：taskId={} 回退={} 结果写入={} 错误={}", task.getId(), restored ? "成功" : "失败", settled,
+                errorMessage, exception);
+        if (settled) {
+            appendSummaryQuietly(sessionId,
+                    "计划执行失败（任务 " + task.getId() + "）：" + taskError
+                            + (restored ? "。画布已回退到计划开始前。" : "。画布回退失败，已保留检查点。"),
+                    task.getId());
+            touched.forEach(step -> publishStep(task, step));
+            eventPublisher.publishQuietly(task.getBoardId(), task.getId(),
+                    TaskEvent.failed(task.getId(), task.getBoardId(), taskError));
+            if (restored) {
+                assetService.purgeObjectsNow(createdAssetKeys);
+                deleteCheckpointQuietly(task.getId());
+            }
         }
-        deleteCheckpointQuietly(task.getId());
     }
 
-    /** 计划被中断：回退后当前步骤 ABORTED、剩余步骤 SKIPPED */
-    private void handleAborted(AiTask task, AiTaskStep active, List<String> createdAssetKeys, UUID sessionId) {
+    /** 计划被中断：回退后当前步骤 ABORTED、剩余步骤 SKIPPED；回退失败保留检查点 */
+    private void handleAborted(AiTask task, AiTaskStep active, List<String> createdAssetKeys, UUID sessionId,
+            String workerId) {
         String restoreError = restoreQuietly(task);
         boolean restored = restoreError == null;
         String message = restored ? "任务已中断，画布已恢复到计划开始前"
                 : "任务已中断，但画布回退失败：" + restoreError;
         List<AiTaskStep> touched = finishSteps(task, active, AiTaskStepStatus.ABORTED, message);
-        transactionTemplate.executeWithoutResult(status -> {
-            AiTask current = taskRepository.findById(task.getId()).orElseThrow();
-            current.markAborted();
-            taskRepository.save(current);
-        });
-        log.warn("计划执行被中断：taskId={} 回退={}", task.getId(), restored ? "成功" : "失败");
-        appendSummaryQuietly(sessionId, "计划已中断（任务 " + task.getId() + "）：" + message + "。",
-                task.getId());
-        touched.forEach(step -> publishStep(task, step));
-        eventPublisher.publishQuietly(task.getBoardId(), task.getId(),
-                TaskEvent.aborted(task.getId(), task.getBoardId()));
-        if (restored) {
-            assetService.purgeObjectsNow(createdAssetKeys);
+        Integer updated = transactionTemplate.execute(status -> taskRepository.markAbortedByWorker(task.getId(),
+                workerId, AiTaskStatus.ABORTED, ACTIVE_STATUSES, Instant.now()));
+        boolean settled = updated != null && updated > 0;
+        log.warn("计划执行被中断：taskId={} 回退={} 结果写入={}", task.getId(), restored ? "成功" : "失败", settled);
+        if (settled) {
+            appendSummaryQuietly(sessionId, "计划已中断（任务 " + task.getId() + "）：" + message
+                    + (restored ? "。" : "。画布回退失败，已保留检查点。"), task.getId());
+            touched.forEach(step -> publishStep(task, step));
+            eventPublisher.publishQuietly(task.getBoardId(), task.getId(),
+                    TaskEvent.aborted(task.getId(), task.getBoardId()));
+            if (restored) {
+                assetService.purgeObjectsNow(createdAssetKeys);
+                deleteCheckpointQuietly(task.getId());
+            }
         }
-        deleteCheckpointQuietly(task.getId());
     }
 
     /** 检查点保存失败：画布未动，不需要回退，所有步骤标记未执行 */
-    private void finishWithoutCheckpoint(AiTask task, String errorMessage, UUID sessionId) {
+    private void finishWithoutCheckpoint(AiTask task, String errorMessage, UUID sessionId, String workerId) {
         List<AiTaskStep> touched = finishSteps(task, null, AiTaskStepStatus.FAILED, errorMessage);
-        transactionTemplate.executeWithoutResult(status -> {
-            AiTask current = taskRepository.findById(task.getId()).orElseThrow();
-            current.markFailed(errorMessage);
-            taskRepository.save(current);
-        });
+        Integer updated = transactionTemplate.execute(status -> taskRepository.markFailedByWorker(task.getId(),
+                workerId, AiTaskStatus.FAILED, ACTIVE_STATUSES, truncate(errorMessage), Instant.now()));
+        boolean settled = updated != null && updated > 0;
+        if (!settled) {
+            return;
+        }
         appendSummaryQuietly(sessionId,
                 "计划执行失败（任务 " + task.getId() + "）：" + errorMessage + "。画布未发生修改。",
                 task.getId());
@@ -558,37 +611,41 @@ public class AgentPlanExecutor {
     }
 
     /** 开始步骤：更新步骤状态与任务进度，提交后推送步骤事件 */
-    private void startStep(AiTask task, AiTaskStep step, int index, int total) {
+    private void startStep(AiTask task, AiTaskStep step, int index, int total, String workerId) {
         step.start("正在执行");
         transactionTemplate.executeWithoutResult(status -> {
             stepRepository.save(step);
-            updateTaskProgress(task.getId(), index * 100 / total,
+            updateTaskProgress(task.getId(), workerId, index * 100 / total,
                     "步骤 " + (index + 1) + "/" + total + "：" + step.getTitle());
         });
         publishStep(task, step);
     }
 
     /** 步骤内百分比换算为计划级进度；进度上报失败不影响执行 */
-    private void reportProgress(AiTask task, int index, int total, int percent, String message) {
+    private void reportProgress(AiTask task, int index, int total, int percent, String message, String workerId) {
         int planProgress = Math.min(99, (index * 100 + Math.max(0, Math.min(percent, 100))) / total);
+        boolean updated = false;
         try {
-            transactionTemplate.executeWithoutResult(status -> {
-                AiTask current = taskRepository.findById(task.getId()).orElseThrow();
-                current.updateProgress(planProgress, message);
-                taskRepository.save(current);
-            });
+            updated = updateTaskProgress(task.getId(), workerId, planProgress, message);
         } catch (RuntimeException exception) {
             log.warn("更新任务进度失败：taskId={} error={}", task.getId(), exception.getMessage());
         }
-        eventPublisher.publishQuietly(task.getBoardId(), task.getId(),
-                TaskEvent.progress(task.getId(), task.getBoardId(), planProgress, message));
+        if (updated) {
+            eventPublisher.publishQuietly(task.getBoardId(), task.getId(),
+                    TaskEvent.progress(task.getId(), task.getBoardId(), planProgress, message));
+        }
     }
 
-    /** 事务内更新任务进度（同时刷新心跳锁） */
-    private void updateTaskProgress(UUID taskId, int progress, String message) {
-        AiTask current = taskRepository.findById(taskId).orElseThrow();
-        current.updateProgress(progress, message);
-        taskRepository.save(current);
+    /**
+     * 条件更新任务进度并顺带续锁：只允许锁持有者更新 RUNNING/ABORTING 任务，
+     * 过期进度不会覆盖终态；返回 false 表示任务已不由当前 worker 推进，不再推送进度事件。
+     */
+    private boolean updateTaskProgress(UUID taskId, String workerId, int progress, String message) {
+        Instant now = Instant.now();
+        Instant expiresAt = now.plusSeconds(properties.ai().task().lockTtlSeconds());
+        int updated = taskRepository.updateProgressIfActive(taskId, workerId,
+                Math.max(0, Math.min(progress, 100)), message, now, expiresAt, PROGRESS_STATUSES);
+        return updated > 0;
     }
 
     private void publishStep(AiTask task, AiTaskStep step) {

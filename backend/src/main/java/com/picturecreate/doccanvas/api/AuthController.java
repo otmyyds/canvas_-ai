@@ -13,7 +13,10 @@ import com.picturecreate.doccanvas.api.dto.AuthDtos.RefreshRequest;
 import com.picturecreate.doccanvas.api.dto.AuthDtos.RegisterRequest;
 import com.picturecreate.doccanvas.common.Result;
 import com.picturecreate.doccanvas.service.AuthService;
+import com.picturecreate.doccanvas.service.CurrentUser;
+import com.picturecreate.doccanvas.service.CurrentUserService;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 
 @RestController
@@ -23,9 +26,11 @@ public class AuthController {
     private static final Logger log = LoggerFactory.getLogger(AuthController.class);
 
     private final AuthService authService;
+    private final CurrentUserService currentUserService;
 
-    public AuthController(AuthService authService) {
+    public AuthController(AuthService authService, CurrentUserService currentUserService) {
         this.authService = authService;
+        this.currentUserService = currentUserService;
     }
 
     @PostMapping("/register")
@@ -45,5 +50,13 @@ public class AuthController {
     public Result<AuthResponse> refresh(@Valid @RequestBody RefreshRequest body) {
         log.info("刷新访问令牌");
         return Result.success(authService.refresh(body.refreshToken()));
+    }
+
+    /** 登出：递增令牌版本，当前 access/refresh 令牌全部失效 */
+    @PostMapping("/logout")
+    public Result<Void> logout(HttpServletRequest request) {
+        CurrentUser user = currentUserService.resolve(request);
+        authService.logout(user);
+        return Result.success(null);
     }
 }

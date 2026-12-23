@@ -8,7 +8,9 @@
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bench:seed": "node scripts/bench/seed-10k.mjs",
+    "bench:10k": "node scripts/bench/benchmark-10k.mjs"
   },
   "dependencies": {
     "@stomp/stompjs": "^7.1.1",
@@ -32,6 +34,7 @@
     "eslint": "^9.18.0",
     "eslint-config-next": "^15.1.6",
     "jsdom": "^31.0.1",
+    "playwright": "^1.66.0",
     "postcss": "^8.5.1",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.3",

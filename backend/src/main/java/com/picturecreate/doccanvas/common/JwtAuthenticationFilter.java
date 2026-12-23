@@ -1,12 +1,14 @@
 package com.picturecreate.doccanvas.common;
 
 import java.io.IOException;
-import java.util.UUID;
 
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
+
+import com.picturecreate.doccanvas.domain.UserAccount;
+import com.picturecreate.doccanvas.repository.UserAccountRepository;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -15,14 +17,17 @@ import jakarta.servlet.http.HttpServletResponse;
 
 /**
  * 从 Authorization: Bearer <token> 解析用户并写入 SecurityContext。
- * 认证用户 principal 为 userId（UUID），用户身份只来自验签后的 token。
+ * 认证用户 principal 为 userId（UUID），用户身份只来自验签后的 token；
+ * 同时校验 users.token_version，登出/改密/改邮箱后旧令牌立即失效。
  */
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private final JwtService jwtService;
+    private final UserAccountRepository userAccountRepository;
 
-    public JwtAuthenticationFilter(JwtService jwtService) {
+    public JwtAuthenticationFilter(JwtService jwtService, UserAccountRepository userAccountRepository) {
         this.jwtService = jwtService;
+        this.userAccountRepository = userAccountRepository;
     }
 
     @Override
@@ -38,13 +43,16 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             token = request.getParameter("token");
         }
         if (token != null) {
-            UUID userId = jwtService.parseAccessToken(token);
-            if (userId != null) {
-                var authentication = new UsernamePasswordAuthenticationToken(
-                        userId,
-                        null,
-                        java.util.List.of(new SimpleGrantedAuthority("ROLE_USER")));
-                SecurityContextHolder.getContext().setAuthentication(authentication);
+            JwtService.TokenClaims claims = jwtService.parseAccessToken(token);
+            if (claims != null) {
+                UserAccount user = userAccountRepository.findById(claims.userId()).orElse(null);
+                if (user != null && user.getTokenVersion() == claims.tokenVersion()) {
+                    var authentication = new UsernamePasswordAuthenticationToken(
+                            claims.userId(),
+                            null,
+                            java.util.List.of(new SimpleGrantedAuthority("ROLE_USER")));
+                    SecurityContextHolder.getContext().setAuthentication(authentication);
+                }
             }
         }
         chain.doFilter(request, response);

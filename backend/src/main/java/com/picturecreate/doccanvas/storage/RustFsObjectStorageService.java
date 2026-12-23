@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -93,6 +94,27 @@ public class RustFsObjectStorageService implements ObjectStorageService {
     public void delete(String key) {
         String bucket = properties.rustfs().bucket();
         s3Client.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build());
+    }
+
+    @Override
+    public List<StoredObjectSummary> list(String prefix) {
+        String bucket = properties.rustfs().bucket();
+        List<StoredObjectSummary> result = new ArrayList<>();
+        String continuationToken = null;
+        do {
+            ListObjectsV2Response page = s3Client.listObjectsV2(ListObjectsV2Request.builder()
+                    .bucket(bucket)
+                    .prefix(prefix)
+                    .continuationToken(continuationToken)
+                    .build());
+            for (software.amazon.awssdk.services.s3.model.S3Object object : page.contents()) {
+                result.add(new StoredObjectSummary(object.key(), object.lastModified()));
+            }
+            continuationToken = Boolean.TRUE.equals(page.isTruncated())
+                    ? page.nextContinuationToken()
+                    : null;
+        } while (continuationToken != null);
+        return result;
     }
 
     @Override

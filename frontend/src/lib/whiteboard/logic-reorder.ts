@@ -97,7 +97,12 @@ export function computeReorder(editor: TldrawEditor, node: MindmapNodeShape): Re
   if (!parentBounds || !draggedBounds) {
     return null;
   }
-  const siblings = context.edges.filter((edge) => edge.fromShapeId === parent.parentId);
+  // 同一父节点下的兄弟以 sortOrder 为权威顺序：合并增量时既有连线在位更新，
+  // context.edges 数组顺序不会随重排变化，直接用数组顺序会导致两个子节点交换一次后再也判定不出变化。
+  const siblings = context.edges
+    .filter((edge) => edge.fromShapeId === parent.parentId)
+    .slice()
+    .sort((left, right) => (left.sortOrder ?? 0) - (right.sortOrder ?? 0));
   const draggedEdge = siblings.find((edge) => edge.toShapeId === uuidOf(node.id));
   if (!draggedEdge) {
     return null;

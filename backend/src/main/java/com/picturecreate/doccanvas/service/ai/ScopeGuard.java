@@ -45,7 +45,7 @@ public class ScopeGuard {
         if (canvasRelated) {
             return null;
         }
-        log.info("命中能力范围硬拒绝：prompt={}", prompt);
+        log.debug("命中能力范围硬拒绝：prompt={}", prompt);
         return "抱歉，我只能处理画布上的内容生成（思维导图、流程图、图片、资料摘要、学习计划、产品需求等）或回答关于本系统的使用问题，无法处理这类请求。";
     }
 }

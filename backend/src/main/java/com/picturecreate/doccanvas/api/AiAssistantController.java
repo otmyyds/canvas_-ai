@@ -70,7 +70,7 @@ public class AiAssistantController {
             return Result.success(AssistResponse.reply(refusal, null));
         }
         AssistOutcome outcome = agentAssistService.assist(boardId, user, body.prompt(), selectedShapeIds,
-                body.sessionId());
+                body.sessionId(), body.idempotencyKey());
         if (outcome.task() != null) {
             return Result.success(AssistResponse.task(outcome.task(), outcome.sessionId()));
         }
@@ -84,7 +84,8 @@ public class AiAssistantController {
     public record AssistRequest(
             @NotBlank(message = "输入不能为空") String prompt,
             List<String> selectedShapeIds,
-            UUID sessionId) {
+            UUID sessionId,
+            String idempotencyKey) {
     }
 
     /** 响应体：kind=reply 时 reply 有值，kind=task 时 task 有值；sessionId 用于后续多轮对话 */

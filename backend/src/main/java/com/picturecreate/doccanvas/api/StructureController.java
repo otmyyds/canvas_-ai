@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.picturecreate.doccanvas.api.ShapeController.ShapeResponse;
 import com.picturecreate.doccanvas.api.dto.BoardEdgeDtos.BoardEdgeResponse;
+import com.picturecreate.doccanvas.api.dto.BoardMutationDtos.BoardMutationResponse;
 import com.picturecreate.doccanvas.common.Result;
 import com.picturecreate.doccanvas.service.CurrentUser;
 import com.picturecreate.doccanvas.service.CurrentUserService;
@@ -41,7 +42,7 @@ public class StructureController {
 
     /** 调整某个节点的子节点顺序；逻辑图一级分支同时提交左右侧，后端按新顺序重排分量 */
     @PatchMapping("/api/boards/{boardId}/structure/order")
-    public Result<List<BoardEdgeResponse>> reorder(@PathVariable UUID boardId, @RequestBody ReorderRequest body,
+    public Result<BoardMutationResponse> reorder(@PathVariable UUID boardId, @RequestBody ReorderRequest body,
             HttpServletRequest request) {
         CurrentUser user = currentUserService.resolve(request);
         if (body == null || body.parentId() == null) {
@@ -52,9 +53,12 @@ public class StructureController {
                         .map(child -> new ChildOrder(child.edgeId(), child.side()))
                         .toList();
         log.info("调整同级顺序：boardId={} parentId={} 子节点数={}", boardId, body.parentId(), children.size());
-        return Result.success(shapeEditService.reorderChildren(boardId, user, body.parentId(), children).stream()
-                .map(BoardEdgeResponse::from)
-                .toList());
+        var result = shapeEditService.reorderChildren(boardId, user, body.expectedRevision(), body.parentId(),
+                children);
+        return Result.success(new BoardMutationResponse(result.revision(),
+                result.changedShapes().stream().map(ShapeResponse::from).toList(),
+                result.changedEdges().stream().map(BoardEdgeResponse::from).toList(),
+                List.of(), List.of()));
     }
 
     /** 纳管画布上手绘的图形与连线：原坐标尺寸落库，返回本地 id 到新节点的映射 */
@@ -73,54 +77,58 @@ public class StructureController {
                         .toList();
         List<AdoptEdge> edges = body.edges() == null ? List.of()
                 : body.edges().stream()
-                        .map(edge -> new AdoptEdge(edge.fromLocalId(), edge.toLocalId()))
+                        .map(edge -> new AdoptEdge(edge.localId(), edge.fromLocalId(), edge.toLocalId()))
                         .toList();
-        AdoptionResult result = shapeEditService.adopt(boardId, user, nodes, edges);
+        AdoptionResult result = shapeEditService.adopt(boardId, user, body.expectedRevision(), nodes, edges);
         log.info("纳管自由图形：boardId={} 节点={} 连线={}", boardId, result.nodes().size(), result.edges().size());
         return Result.success(new AdoptResponse(
                 result.nodes().stream()
                         .map(adopted -> new AdoptedNodeResponse(adopted.localId(), ShapeResponse.from(adopted.shape())))
                         .toList(),
-                result.edges().stream().map(BoardEdgeResponse::from).toList()));
+                result.edges().stream().map(BoardEdgeResponse::from).toList(),
+                result.revision()));
     }
 
     /** 折叠/展开节点：折叠后其后代不参与布局，前端隐藏对应图形 */
     @PatchMapping("/api/boards/{boardId}/structure/collapse")
-    public Result<ShapeResponse> collapse(@PathVariable UUID boardId, @RequestBody CollapseRequest body,
+    public Result<BoardMutationResponse> collapse(@PathVariable UUID boardId, @RequestBody CollapseRequest body,
             HttpServletRequest request) {
         CurrentUser user = currentUserService.resolve(request);
         if (body == null || body.shapeId() == null) {
             throw new IllegalArgumentException("缺少节点 id");
         }
         log.info("切换节点折叠：boardId={} shapeId={} collapsed={}", boardId, body.shapeId(), body.collapsed());
-        return Result.success(
-                ShapeResponse.from(shapeEditService.setCollapsed(boardId, user, body.shapeId(), body.collapsed())));
+        var result = shapeEditService.setCollapsed(boardId, user, body.expectedRevision(), body.shapeId(),
+                body.collapsed());
+        return Result.success(new BoardMutationResponse(result.revision(),
+                result.changedShapes().stream().map(ShapeResponse::from).toList(),
+                List.of(), List.of(), List.of()));
     }
 
-    /** 折叠请求：目标节点 + 目标状态 */
-    public record CollapseRequest(UUID shapeId, boolean collapsed) {
+    /** 折叠请求：目标节点 + 目标状态 + 期望内容版本 */
+    public record CollapseRequest(UUID shapeId, boolean collapsed, Long expectedRevision) {
     }
 
-    /** 同级排序请求：父节点 + 按目标顺序排列的子项 */
-    public record ReorderRequest(UUID parentId, List<ChildItem> children) {
+    /** 同级排序请求：父节点 + 按目标顺序排列的子项 + 期望内容版本 */
+    public record ReorderRequest(UUID parentId, List<ChildItem> children, Long expectedRevision) {
     }
 
     /** 单个子项：连线 id + 逻辑图一级分支的目标侧（LEFT/RIGHT，可空） */
     public record ChildItem(UUID edgeId, String side) {
     }
 
-    /** 纳管请求：自由图形 + 自由连线 */
-    public record AdoptRequest(List<AdoptNodeRequest> nodes, List<AdoptEdgeRequest> edges) {
+    /** 纳管请求：自由图形 + 自由连线 + 期望内容版本 */
+    public record AdoptRequest(List<AdoptNodeRequest> nodes, List<AdoptEdgeRequest> edges, Long expectedRevision) {
     }
 
     public record AdoptNodeRequest(String localId, String title, String shape, Integer level, double x, double y,
             double width, double height, Map<String, String> visual) {
     }
 
-    public record AdoptEdgeRequest(String fromLocalId, String toLocalId) {
+    public record AdoptEdgeRequest(String localId, String fromLocalId, String toLocalId) {
     }
 
-    public record AdoptResponse(List<AdoptedNodeResponse> nodes, List<BoardEdgeResponse> edges) {
+    public record AdoptResponse(List<AdoptedNodeResponse> nodes, List<BoardEdgeResponse> edges, long revision) {
     }
 
     public record AdoptedNodeResponse(String localId, ShapeResponse shape) {

@@ -15,6 +15,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 import com.picturecreate.doccanvas.common.JwtService;
+import com.picturecreate.doccanvas.repository.UserAccountRepository;
 
 /**
  * 安全过滤器链的响应契约：未登录 401 也必须是 {code,message,data}。
@@ -30,6 +31,9 @@ class SecurityConfigTest {
 
     @MockitoBean
     private JwtService jwtService;
+
+    @MockitoBean
+    private UserAccountRepository userAccountRepository;
 
     @MockitoBean
     private AppProperties properties;

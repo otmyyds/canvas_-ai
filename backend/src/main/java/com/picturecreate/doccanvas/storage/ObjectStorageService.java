@@ -3,6 +3,7 @@ package com.picturecreate.doccanvas.storage;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
+import java.util.List;
 
 public interface ObjectStorageService {
 
@@ -11,6 +12,9 @@ public interface ObjectStorageService {
     StoredObjectContent get(String key);
 
     void delete(String key);
+
+    /** 列出某个前缀下的全部对象（用于孤儿封面清理） */
+    List<StoredObjectSummary> list(String prefix);
 
     /** 删除某个前缀下的全部对象（用于删除画布时清理所有历史封面和图片） */
     void deletePrefix(String prefix);
@@ -28,5 +32,9 @@ public interface ObjectStorageService {
     }
 
     record StoredObjectContent(String contentType, byte[] bytes) {
+    }
+
+    /** 对象摘要：key + 最后修改时间，用于判断孤儿对象是否已过保护期 */
+    record StoredObjectSummary(String key, Instant lastModified) {
     }
 }

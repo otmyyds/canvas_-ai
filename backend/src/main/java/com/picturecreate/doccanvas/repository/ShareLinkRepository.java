@@ -13,4 +13,6 @@ import com.picturecreate.doccanvas.domain.ShareLink;
 public interface ShareLinkRepository extends JpaRepository<ShareLink, UUID> {
 
     Optional<ShareLink> findByToken(String token);
+
+    Optional<ShareLink> findByTokenAndBoardIdAndOwnerId(String token, UUID boardId, UUID ownerId);
 }

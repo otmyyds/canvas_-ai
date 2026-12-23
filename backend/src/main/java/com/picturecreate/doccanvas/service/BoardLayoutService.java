@@ -21,9 +21,9 @@ import com.picturecreate.doccanvas.domain.BoardEdge;
 import com.picturecreate.doccanvas.domain.BoardLayoutStyle;
 import com.picturecreate.doccanvas.domain.Shape;
 import com.picturecreate.doccanvas.repository.BoardEdgeRepository;
-import com.picturecreate.doccanvas.repository.BoardRepository;
 import com.picturecreate.doccanvas.repository.ShapeRepository;
 import com.picturecreate.doccanvas.service.ai.BoardActionApplier;
+import com.picturecreate.doccanvas.service.ai.BoardActionApplier.LayoutResult;
 
 /**
  * 画布布局风格：校验、持久化并立即按新风格重排。
@@ -34,24 +34,22 @@ public class BoardLayoutService {
 
     private static final Logger log = LoggerFactory.getLogger(BoardLayoutService.class);
 
-    private final BoardRepository boardRepository;
+    private final BoardService boardService;
     private final ShapeRepository shapeRepository;
     private final BoardEdgeRepository edgeRepository;
     private final BoardActionApplier actionApplier;
     private final AppProperties properties;
     private final ObjectMapper objectMapper;
-    private final BoardEditingGuard editingGuard;
 
-    public BoardLayoutService(BoardRepository boardRepository, ShapeRepository shapeRepository,
+    public BoardLayoutService(BoardService boardService, ShapeRepository shapeRepository,
             BoardEdgeRepository edgeRepository, BoardActionApplier actionApplier, AppProperties properties,
-            ObjectMapper objectMapper, BoardEditingGuard editingGuard) {
-        this.boardRepository = boardRepository;
+            ObjectMapper objectMapper) {
+        this.boardService = boardService;
         this.shapeRepository = shapeRepository;
         this.edgeRepository = edgeRepository;
         this.actionApplier = actionApplier;
         this.properties = properties;
         this.objectMapper = objectMapper;
-        this.editingGuard = editingGuard;
     }
 
     /** 树形图排列记忆：结构签名 + 每个节点的坐标尺寸 */
@@ -61,12 +59,15 @@ public class BoardLayoutService {
     private record RadialNode(String id, double x, double y, double width, double height) {
     }
 
+    /** 切换布局风格结果：最新画布 + 本次变更节点 */
+    public record LayoutStyleUpdateResult(Board board, List<Shape> changedShapes, long revision) {
+    }
+
     /** 切换布局风格；节点数超过上限时不允许树形图（径向） */
     @Transactional
-    public Board updateLayoutStyle(UUID boardId, CurrentUser user, String layoutStyle) {
-        editingGuard.assertEditable(boardId);
-        Board board = boardRepository.findByIdAndOwnerIdForUpdate(boardId, user.id())
-                .orElseThrow(() -> new NotFoundException("画布不存在"));
+    public LayoutStyleUpdateResult updateLayoutStyle(UUID boardId, CurrentUser user, Long expectedRevision,
+            String layoutStyle) {
+        Board board = boardService.lockForEdit(boardId, user, expectedRevision);
         BoardLayoutStyle target = parse(layoutStyle);
         int radialMaxNodes = properties.ai().layout().radialMaxNodes();
         long nodeCount = shapeRepository.countByBoardId(boardId);
@@ -74,34 +75,44 @@ public class BoardLayoutService {
             throw new IllegalArgumentException("画布节点数超过 " + radialMaxNodes + "，仅支持逻辑图");
         }
         BoardLayoutStyle previous = board.getLayoutStyle();
+        List<Shape> changedShapes;
+        long revision;
         if (previous == BoardLayoutStyle.RADIAL && target == BoardLayoutStyle.LOGIC) {
             // 进逻辑图前记住树形图排列，再按逻辑图算法重排
             board.rememberRadialLayout(captureRadialLayout(boardId));
             board.changeLayoutStyle(target);
-            actionApplier.layoutExistingBoard(boardId);
+            LayoutResult layout = actionApplier.layoutExistingBoard(boardId);
+            changedShapes = layout.changedShapes();
+            revision = layout.revision();
         } else if (previous == BoardLayoutStyle.LOGIC && target == BoardLayoutStyle.RADIAL) {
             // 先改风格：重排按 board 上的风格选算法，顺序反了会用旧风格排版
             board.changeLayoutStyle(target);
             if (!restoreRadialLayout(board, boardId)) {
                 // 结构变了（逻辑图里增删过节点）：丢弃旧排列，按树形图算法重排
                 board.rememberRadialLayout(null);
-                actionApplier.layoutExistingBoard(boardId);
+                LayoutResult layout = actionApplier.layoutExistingBoard(boardId);
+                changedShapes = layout.changedShapes();
+                revision = layout.revision();
+            } else {
+                // 恢复树形图记忆不改布局风格以外的结构，直接递增 revision 并返回全部节点
+                revision = boardService.bumpRevision(board);
+                changedShapes = shapeRepository.findByBoardIdOrderByCreatedAtAsc(boardId);
             }
         } else {
             board.changeLayoutStyle(target);
-            actionApplier.layoutExistingBoard(boardId);
+            LayoutResult layout = actionApplier.layoutExistingBoard(boardId);
+            changedShapes = layout.changedShapes();
+            revision = layout.revision();
         }
-        log.info("画布布局已切换：boardId={} style={} 节点={}", boardId, target, nodeCount);
-        return board;
+        log.info("画布布局已切换：boardId={} style={} 节点={} 变更={}", boardId, target, nodeCount, changedShapes.size());
+        return new LayoutStyleUpdateResult(board, changedShapes, revision);
     }
 
     /** 整理画布：按连通分量把整张画布重新布局，不新增、不删除 */
     @Transactional
-    public void applyLayout(UUID boardId, CurrentUser user) {
-        editingGuard.assertEditable(boardId);
-        boardRepository.findByIdAndOwnerIdForUpdate(boardId, user.id())
-                .orElseThrow(() -> new NotFoundException("画布不存在"));
-        actionApplier.layoutExistingBoard(boardId);
+    public LayoutResult applyLayout(UUID boardId, CurrentUser user, Long expectedRevision) {
+        boardService.lockForEdit(boardId, user, expectedRevision);
+        return actionApplier.layoutExistingBoard(boardId);
     }
 
     /** 保存当前树形图排列：签名用于判断切回来时结构是否变化 */

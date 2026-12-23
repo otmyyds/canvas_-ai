@@ -1,5 +1,6 @@
 package com.picturecreate.doccanvas.api;
 
+import java.time.Duration;
 import java.util.UUID;
 
 import org.springframework.http.CacheControl;
@@ -62,7 +63,9 @@ public class BoardCoverController {
         StoredObjectContent content = coverService.readCover(boardId, user);
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType(content.contentType()))
-                .cacheControl(CacheControl.noCache())
+                // URL 带 ?v=coverVersion，封面文件不可变，允许浏览器私有缓存 7 天
+                .cacheControl(CacheControl.maxAge(Duration.ofDays(7)).cachePrivate())
+                .header("X-Content-Type-Options", "nosniff")
                 .body(content.bytes());
     }
 

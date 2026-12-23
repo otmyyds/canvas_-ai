@@ -15,6 +15,7 @@ import {
   Search,
   Shapes,
   Trash2,
+  Upload,
   User
 } from "lucide-react";
 import { api, authToken, clearAuthSession } from "@/lib/api";
@@ -23,6 +24,8 @@ import { Button, GhostButton, Input } from "@/components/ui";
 import { ThemePicker } from "@/components/theme-picker";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { CreateBoardDialog } from "@/components/create-board-dialog";
+import { ImportProjectDialog } from "@/components/board/import-project-dialog";
+import { stashImportedCamera, type ProjectFilePreview } from "@/lib/project-file";
 
 /** 首页每页画布数量 */
 const PAGE_SIZE = 9;
@@ -78,6 +81,7 @@ export default function WorkspacePage() {
   const [keyword, setKeyword] = useState("");
   const [loading, setLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<Board>();
@@ -141,7 +145,13 @@ export default function WorkspacePage() {
     void loadBoards(page, keyword);
   }, [keyword, loadBoards, page]);
 
-  function logout() {
+  async function logout() {
+    try {
+      // 通知后端递增 tokenVersion，吊销当前账号已签发的全部令牌
+      await api.logout();
+    } catch {
+      // 登出接口失败不阻塞本地退出
+    }
     clearAuthSession();
     router.push("/login");
   }
@@ -165,6 +175,15 @@ export default function WorkspacePage() {
     } finally {
       setCreating(false);
     }
+  }
+
+  async function importProjectAsNew(payload: { text: string; preview: ProjectFilePreview; title?: string }) {
+    const result = await api.importProjectAsNew(payload.text, payload.title ?? payload.preview.title);
+    stashImportedCamera(result.boardId, result.camera);
+    setImportOpen(false);
+    setQuery("");
+    setKeyword("");
+    router.push(`/board/${result.boardId}`);
   }
 
   async function confirmDelete() {
@@ -205,7 +224,7 @@ export default function WorkspacePage() {
               个人中心
             </Link>
             <ThemePicker />
-            <GhostButton onClick={logout} title="退出登录">
+            <GhostButton onClick={() => void logout()} title="退出登录">
               <LogOut className="h-4 w-4" />
               退出
             </GhostButton>
@@ -222,10 +241,16 @@ export default function WorkspacePage() {
                 创建画布、上传资料，让 AI 生成思维导图与流程图。内容保存在你的私人工作区。
               </p>
             </div>
-            <Button onClick={() => setCreateOpen(true)} className="w-full shrink-0 md:w-auto">
-              <Plus className="h-4 w-4" />
-              新建画布
-            </Button>
+            <div className="flex w-full shrink-0 flex-col gap-2 sm:flex-row md:w-auto">
+              <Button onClick={() => setCreateOpen(true)} className="w-full sm:w-auto">
+                <Plus className="h-4 w-4" />
+                新建画布
+              </Button>
+              <GhostButton onClick={() => setImportOpen(true)} className="w-full sm:w-auto" title="导入 .doccanvas.json 为新画布">
+                <Upload className="h-4 w-4" />
+                导入项目
+              </GhostButton>
+            </div>
           </div>
         </div>
 
@@ -274,10 +299,16 @@ export default function WorkspacePage() {
                     <p className="mt-1 text-sm text-ink/55">创建你的第一张画布，开始整理资料和思路。</p>
                   )}
                   {!keyword ? (
-                    <Button onClick={() => setCreateOpen(true)} className="mt-4">
-                      <Plus className="h-4 w-4" />
-                      新建画布
-                    </Button>
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <Button onClick={() => setCreateOpen(true)}>
+                        <Plus className="h-4 w-4" />
+                        新建画布
+                      </Button>
+                      <GhostButton onClick={() => setImportOpen(true)}>
+                        <Upload className="h-4 w-4" />
+                        导入项目
+                      </GhostButton>
+                    </div>
                   ) : null}
                 </div>
               ) : null}
@@ -402,6 +433,13 @@ export default function WorkspacePage() {
         creating={creating}
         onClose={() => setCreateOpen(false)}
         onCreate={(title) => void createBoard(title)}
+      />
+
+      <ImportProjectDialog
+        open={importOpen}
+        mode="new"
+        onClose={() => setImportOpen(false)}
+        onConfirm={importProjectAsNew}
       />
 
       <ConfirmDialog

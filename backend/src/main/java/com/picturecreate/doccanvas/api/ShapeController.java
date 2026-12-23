@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.slf4j.Logger;
@@ -20,9 +21,11 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.picturecreate.doccanvas.api.dto.BoardEdgeDtos.BoardEdgeResponse;
+import com.picturecreate.doccanvas.api.dto.BoardMutationDtos.BoardMutationResponse;
 import com.picturecreate.doccanvas.common.Result;
 import com.picturecreate.doccanvas.domain.Shape;
 import com.picturecreate.doccanvas.repository.ShapeRepository;
+import com.picturecreate.doccanvas.service.ShapeEditService.FieldUpdateResult;
 import com.picturecreate.doccanvas.service.BoardService;
 import com.picturecreate.doccanvas.service.CurrentUser;
 import com.picturecreate.doccanvas.service.CurrentUserService;
@@ -58,8 +61,8 @@ public class ShapeController {
             HttpServletRequest request) {
         CurrentUser user = currentUserService.resolve(request);
         log.info("新建图形节点：boardId={} parentId={} title={}", boardId, body.parentId(), body.title());
-        BoardActionApplier.CreateNodeResult result = shapeEditService.createNode(boardId, user, body.parentId(),
-                body.title());
+        BoardActionApplier.CreateNodeResult result = shapeEditService.createNode(boardId, user,
+                body.expectedRevision(), body.parentId(), body.title());
         return Result.success(ShapeCreateResponse.from(result));
     }
 
@@ -75,9 +78,9 @@ public class ShapeController {
                 .toList());
     }
 
-    /** 回写用户手动编辑（拖动位置 / 改标题 / 改尺寸），统一 tldraw 快照与 shapes 表 */
+    /** 回写用户手动编辑（拖动位置 / 改标题 / 改尺寸），返回 revision 与变更节点增量 */
     @PatchMapping("/api/shapes/{shapeId}")
-    public Result<ShapeResponse> update(@PathVariable UUID shapeId, @RequestBody ShapeUpdateRequest body,
+    public Result<BoardMutationResponse> update(@PathVariable UUID shapeId, @RequestBody ShapeUpdateRequest body,
             HttpServletRequest request) {
         CurrentUser user = currentUserService.resolve(request);
         Shape shape = shapeRepository.findById(shapeId)
@@ -87,16 +90,23 @@ public class ShapeController {
         // 标题变化会影响节点尺寸和兄弟位置，交给布局服务按新文字重排所属分量；
         // 拖动、改色、改尺寸等普通编辑仍然只写字段，不触发布局。
         if (body.title() != null && !body.title().equals(shape.getTitle())) {
-            Shape saved = shapeEditService.updateTitle(shape.getBoardId(), user, shapeId, body.title(), visualJson);
+            var result = shapeEditService.updateTitle(shape.getBoardId(), user, body.expectedRevision(), shapeId,
+                    body.title(), visualJson);
+            Shape saved = result.shape();
             log.info("修改图形节点标题：shapeId={} title={} pos=({},{}) size={}x{}", shapeId, saved.getTitle(),
                     saved.getX(), saved.getY(), saved.getWidth(), saved.getHeight());
-            return Result.success(ShapeResponse.from(saved));
+            return Result.success(new BoardMutationResponse(result.revision(),
+                    result.changedShapes().stream().map(ShapeResponse::from).toList(),
+                    List.of(), List.of(), List.of()));
         }
-        Shape saved = shapeEditService.updateFields(shape.getBoardId(), user, shapeId, body.title(),
-                body.x(), body.y(), body.width(), body.height(), visualJson);
+        FieldUpdateResult result = shapeEditService.updateFields(shape.getBoardId(), user,
+                body.expectedRevision(), shapeId, body.title(), body.x(), body.y(), body.width(), body.height(),
+                visualJson);
+        Shape saved = result.shape();
         log.info("更新图形节点：shapeId={} title={} pos=({},{}) size={}x{}", shapeId, saved.getTitle(),
                 saved.getX(), saved.getY(), saved.getWidth(), saved.getHeight());
-        return Result.success(ShapeResponse.from(saved));
+        return Result.success(new BoardMutationResponse(result.revision(),
+                List.of(ShapeResponse.from(saved)), List.of(), List.of(), List.of()));
     }
 
     /**
@@ -106,25 +116,30 @@ public class ShapeController {
      * 前端 request() 只在 204 时跳过解析，200 会拿空 body 去调 response.json() 抛 SyntaxError。
      */
     @DeleteMapping("/api/shapes/{shapeId}")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@PathVariable UUID shapeId, HttpServletRequest request) {
+    public Result<BoardMutationResponse> delete(@PathVariable UUID shapeId,
+            @RequestParam(required = false) Long expectedRevision, HttpServletRequest request) {
         CurrentUser user = currentUserService.resolve(request);
-        log.info("删除图形节点：shapeId={}", shapeId);
+        log.info("删除图形节点：shapeId={} expectedRevision={}", shapeId, expectedRevision);
         Shape shape = shapeRepository.findById(shapeId)
                 .orElseThrow(() -> new NotFoundException("图形节点不存在"));
         // 思维导图分量删整棵子树并清理连线，剩余节点原地重排
-        shapeEditService.delete(shape.getBoardId(), user, shapeId);
+        var result = shapeEditService.delete(shape.getBoardId(), user, expectedRevision, shapeId);
+        return Result.success(new BoardMutationResponse(result.revision(),
+                result.changedShapes().stream().map(ShapeResponse::from).toList(),
+                List.of(), result.removedShapeIds(), result.removedEdgeIds()));
     }
 
     /** 新建节点的增量响应：前端据此合并节点/连线，不重新拉取整张画布 */
     public record ShapeCreateResponse(ShapeResponse created, List<ShapeResponse> changedShapes,
-            List<BoardEdgeResponse> changedEdges) {
+            List<BoardEdgeResponse> changedEdges, long revision, List<UUID> removedShapeIds,
+            List<UUID> removedEdgeIds) {
 
         public static ShapeCreateResponse from(BoardActionApplier.CreateNodeResult result) {
             return new ShapeCreateResponse(
                     ShapeResponse.from(result.created()),
                     result.changedShapes().stream().map(ShapeResponse::from).toList(),
-                    result.changedEdges().stream().map(BoardEdgeResponse::from).toList());
+                    result.changedEdges().stream().map(BoardEdgeResponse::from).toList(),
+                    result.revision(), result.removedShapeIds(), result.removedEdgeIds());
         }
     }
 
@@ -163,13 +178,13 @@ public class ShapeController {
         }
     }
 
-    /** 用户编辑图形节点的请求体（标题/位置/尺寸/视觉属性） */
+    /** 用户编辑图形节点的请求体（标题/位置/尺寸/视觉属性 + 期望内容版本） */
     public record ShapeUpdateRequest(String title, double x, double y, double width, double height,
-            Map<String, String> visual) {
+            Map<String, String> visual, Long expectedRevision) {
     }
 
-    /** 新建节点的请求体：父节点 id（可为空，表示创建根节点）+ 可选标题 */
-    public record ShapeCreateRequest(UUID parentId, String title) {
+    /** 新建节点的请求体：父节点 id（可为空，表示创建根节点）+ 可选标题 + 期望内容版本 */
+    public record ShapeCreateRequest(UUID parentId, String title, Long expectedRevision) {
     }
 
     /** 视觉属性序列化：写入前转成库里的 JSON 文本 */

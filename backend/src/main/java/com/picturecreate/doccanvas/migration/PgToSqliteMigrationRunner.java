@@ -21,8 +21,10 @@ import org.springframework.stereotype.Component;
  * PostgreSQL -> SQLite 一次性迁移。
  *
  * 只有设置 app.migrate.pg-url 时才执行；正常 lite 启动不会触发。
- * 迁移基础画布数据：users、boards、shapes、board_edges、board_snapshots。
- * AI/RAG/Agent/分享/反馈表和图片文件不迁移，图片资产需要后续单独处理。
+ * 迁移基础画布数据：users、boards（含 revision）、shapes（含 manual_size）、board_edges、
+ * 最新 board_snapshots、board_canvas_elements、board_canvas_bindings。
+ * AI/RAG/Agent/分享/反馈表和图片文件不迁移，图片元素引用的 asset_id 在目标库置空。
+ * 先校验行数再提交事务：校验失败时整个事务回滚，不会留下半成品数据。
  */
 @Component
 @Profile("lite")
@@ -77,8 +79,11 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
                 copyShapes(source, target);
                 copyEdges(source, target);
                 copySnapshots(source, target);
-                target.commit();
+                copyElements(source, target);
+                copyBindings(source, target);
+                // 同一事务内先校验数量，再提交，避免校验失败留下半成品
                 verify(source, target);
+                target.commit();
             } catch (Exception exception) {
                 target.rollback();
                 throw exception;
@@ -88,13 +93,13 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
 
     private void copyUsers(Connection source, Connection target) throws SQLException {
         String select = """
-                select id, email, display_name, password_hash, created_at, updated_at
+                select id, email, display_name, password_hash, token_version, created_at, updated_at
                 from users
                 order by created_at
                 """;
         String insert = """
-                insert into users (id, email, display_name, password_hash, created_at, updated_at)
-                values (?, ?, ?, ?, ?, ?)
+                insert into users (id, email, display_name, password_hash, token_version, created_at, updated_at)
+                values (?, ?, ?, ?, ?, ?, ?)
                 """;
         try (PreparedStatement query = source.prepareStatement(select);
                 ResultSet rows = query.executeQuery();
@@ -105,8 +110,9 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
                 write.setString(2, rows.getString("email"));
                 write.setString(3, rows.getString("display_name"));
                 write.setString(4, rows.getString("password_hash"));
-                write.setTimestamp(5, rows.getTimestamp("created_at"));
-                write.setTimestamp(6, rows.getTimestamp("updated_at"));
+                write.setInt(5, rows.getInt("token_version"));
+                write.setTimestamp(6, rows.getTimestamp("created_at"));
+                write.setTimestamp(7, rows.getTimestamp("updated_at"));
                 write.addBatch();
                 if (++count % 500 == 0) {
                     write.executeBatch();
@@ -120,15 +126,15 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
     private void copyBoards(Connection source, Connection target) throws SQLException {
         String select = """
                 select id, owner_id, title, visibility, layout_style, radial_layout_json,
-                       created_at, updated_at
+                       revision, created_at, updated_at
                 from boards
                 order by created_at
                 """;
         String insert = """
                 insert into boards (id, owner_id, title, visibility, layout_style,
                                     radial_layout_json, cover_key, cover_mime, cover_version,
-                                    created_at, updated_at)
-                values (?, ?, ?, ?, ?, ?, null, null, 0, ?, ?)
+                                    revision, version, created_at, updated_at)
+                values (?, ?, ?, ?, ?, ?, null, null, 0, ?, 0, ?, ?)
                 """;
         try (PreparedStatement query = source.prepareStatement(select);
                 ResultSet rows = query.executeQuery();
@@ -141,8 +147,9 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
                 write.setString(4, rows.getString("visibility"));
                 write.setString(5, rows.getString("layout_style"));
                 write.setString(6, rows.getString("radial_layout_json"));
-                write.setTimestamp(7, rows.getTimestamp("created_at"));
-                write.setTimestamp(8, rows.getTimestamp("updated_at"));
+                write.setLong(7, rows.getLong("revision"));
+                write.setTimestamp(8, rows.getTimestamp("created_at"));
+                write.setTimestamp(9, rows.getTimestamp("updated_at"));
                 write.addBatch();
                 if (++count % 500 == 0) {
                     write.executeBatch();
@@ -156,14 +163,14 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
     private void copyShapes(Connection source, Connection target) throws SQLException {
         String select = """
                 select id, board_id, title, shape, level, x, y, width, height,
-                       visual_json, collapsed, created_at, updated_at
+                       visual_json, collapsed, manual_size, created_at, updated_at
                 from shapes
                 order by created_at
                 """;
         String insert = """
                 insert into shapes (id, board_id, title, shape, level, x, y, width, height,
-                                    visual_json, collapsed, created_at, updated_at)
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    visual_json, collapsed, manual_size, created_at, updated_at)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """;
         try (PreparedStatement query = source.prepareStatement(select);
                 ResultSet rows = query.executeQuery();
@@ -181,8 +188,9 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
                 write.setDouble(9, rows.getDouble("height"));
                 write.setString(10, rows.getString("visual_json"));
                 write.setInt(11, rows.getBoolean("collapsed") ? 1 : 0);
-                write.setTimestamp(12, rows.getTimestamp("created_at"));
-                write.setTimestamp(13, rows.getTimestamp("updated_at"));
+                write.setInt(12, rows.getBoolean("manual_size") ? 1 : 0);
+                write.setTimestamp(13, rows.getTimestamp("created_at"));
+                write.setTimestamp(14, rows.getTimestamp("updated_at"));
                 write.addBatch();
                 if (++count % 500 == 0) {
                     write.executeBatch();
@@ -264,8 +272,87 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
         }
     }
 
+    private void copyElements(Connection source, Connection target) throws SQLException {
+        String select = """
+                select id, board_id, element_id, element_type, record_json, x, y, width, height,
+                       asset_id, version, created_at, updated_at
+                from board_canvas_elements
+                order by created_at
+                """;
+        // 图片文件与 assets 表不迁移，asset_id 在目标库置空，避免外键指向不存在的资产
+        String insert = """
+                insert into board_canvas_elements (id, board_id, element_id, element_type, record_json,
+                                                   x, y, width, height, asset_id, version, created_at, updated_at)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, ?, ?, ?)
+                """;
+        try (PreparedStatement query = source.prepareStatement(select);
+                ResultSet rows = query.executeQuery();
+                PreparedStatement write = target.prepareStatement(insert)) {
+            int count = 0;
+            int skippedAssets = 0;
+            while (rows.next()) {
+                if (rows.getString("asset_id") != null) {
+                    skippedAssets++;
+                }
+                write.setString(1, rows.getString("id"));
+                write.setString(2, rows.getString("board_id"));
+                write.setString(3, rows.getString("element_id"));
+                write.setString(4, rows.getString("element_type"));
+                write.setString(5, rows.getString("record_json"));
+                write.setObject(6, rows.getObject("x"));
+                write.setObject(7, rows.getObject("y"));
+                write.setObject(8, rows.getObject("width"));
+                write.setObject(9, rows.getObject("height"));
+                write.setInt(10, rows.getInt("version"));
+                write.setTimestamp(11, rows.getTimestamp("created_at"));
+                write.setTimestamp(12, rows.getTimestamp("updated_at"));
+                write.addBatch();
+                if (++count % 200 == 0) {
+                    write.executeBatch();
+                }
+            }
+            write.executeBatch();
+            log.info("迁移 board_canvas_elements：{} 行；其中 {} 行图片引用 asset_id 置空", count, skippedAssets);
+        }
+    }
+
+    private void copyBindings(Connection source, Connection target) throws SQLException {
+        String select = """
+                select id, board_id, binding_id, binding_type, record_json, version, created_at, updated_at
+                from board_canvas_bindings
+                order by created_at
+                """;
+        String insert = """
+                insert into board_canvas_bindings (id, board_id, binding_id, binding_type, record_json,
+                                                   version, created_at, updated_at)
+                values (?, ?, ?, ?, ?, ?, ?, ?)
+                """;
+        try (PreparedStatement query = source.prepareStatement(select);
+                ResultSet rows = query.executeQuery();
+                PreparedStatement write = target.prepareStatement(insert)) {
+            int count = 0;
+            while (rows.next()) {
+                write.setString(1, rows.getString("id"));
+                write.setString(2, rows.getString("board_id"));
+                write.setString(3, rows.getString("binding_id"));
+                write.setString(4, rows.getString("binding_type"));
+                write.setString(5, rows.getString("record_json"));
+                write.setInt(6, rows.getInt("version"));
+                write.setTimestamp(7, rows.getTimestamp("created_at"));
+                write.setTimestamp(8, rows.getTimestamp("updated_at"));
+                write.addBatch();
+                if (++count % 200 == 0) {
+                    write.executeBatch();
+                }
+            }
+            write.executeBatch();
+            log.info("迁移 board_canvas_bindings：{} 行", count);
+        }
+    }
+
     private void verify(Connection source, Connection target) throws SQLException {
-        for (String table : new String[] { "users", "boards", "shapes", "board_edges", "board_snapshots" }) {
+        for (String table : new String[] { "users", "boards", "shapes", "board_edges", "board_snapshots",
+                "board_canvas_elements", "board_canvas_bindings" }) {
             long sourceCount = count(source, table);
             long targetCount = count(target, table);
             if (sourceCount != targetCount) {
@@ -284,6 +371,8 @@ public class PgToSqliteMigrationRunner implements ApplicationRunner {
         try (Statement statement = target.createStatement()) {
             statement.executeUpdate("delete from assets");
             statement.executeUpdate("delete from board_snapshots");
+            statement.executeUpdate("delete from board_canvas_bindings");
+            statement.executeUpdate("delete from board_canvas_elements");
             statement.executeUpdate("delete from board_edges");
             statement.executeUpdate("delete from shapes");
             statement.executeUpdate("delete from boards");

@@ -61,8 +61,8 @@ Windows 提供便携包；Linux 可用构建脚本自行打包，暂不提供预
 ### 数据与导出
 
 - 轻量版使用本地 SQLite 和本地文件存储，不依赖数据库服务；完整版使用 PostgreSQL + pgvector、Redis 和 RustFS。
-- 自动保存快照；支持备份、恢复和 PostgreSQL → SQLite 迁移。
-- 完整版支持只读分享链接；暂不支持撤销、有效期管理和导入。
+- 自动保存画布内容；支持备份、恢复和 PostgreSQL → SQLite 迁移。
+- 完整版支持带默认有效期的只读分享链接，可随时手动撤销；暂不支持导入。
 
 ![工作台与画布封面](./assets/readme/02-workspace.png)
 <sub>完整 AI 版工作台：画布封面、搜索和最近更新。轻量版保留同一套画布与封面。</sub>
@@ -149,6 +149,10 @@ npm --prefix frontend run dev
 | `SERPAPI_API_KEY` | 可选，联网搜索 |
 | `NEXT_PUBLIC_API_BASE` | 前端访问后端的地址，默认 `http://localhost:8080` |
 | `FRONTEND_ORIGIN` | 后端 CORS 允许的前端地址，默认 `http://localhost:3000` |
+| `REGISTRATION_ENABLED` | 是否开放注册，默认 `false`（关闭） |
+| `SHARE_TTL_DAYS` | 分享链接默认有效期（天），默认 `7` |
+| `AI_RAG_MIN_SIMILARITY` | RAG 向量检索相似度下限（0~1），默认 `0.2` |
+| `SERVER_ADDRESS` | 后端监听地址；轻量版默认 `127.0.0.1`，仅本机访问 |
 
 AI 有两条接入路径：
 
@@ -157,12 +161,14 @@ AI 有两条接入路径：
 
 不配置模型密钥时画布仍可使用；也可以设置 `AI_ENABLED=false` 隐藏 AI 入口。默认模型名以 `application.yml` 为准，示例变量见 `.env.example`。
 
+修改 `EMBEDDING_DIMENSIONS` 或 embedding 模型后，需要同步调整 `document_chunks.embedding` 的向量维度与 HNSW 索引，并在画布资料面板对已有资料执行「重建索引」，否则检索不可用。
+
 | profile | 数据库 | 文件存储 | AI | 用途 |
 |---|---|---|---|---|
 | `lite` | SQLite | 本地 `data/storage` | 关闭 | 本地便携版 |
 | 默认 / `dev` | PostgreSQL | RustFS / S3 | 开启 | 开发、完整 AI 版 |
 
-轻量版数据在程序目录下的 `data/`，包含 SQLite、`jwt.secret`、`storage/`、`backups/`、`logs/` 和 `run/`。单张图片最大 5MB，画布封面最大 1MB；完整版图片上传还受 `spring.servlet.multipart` 配置限制。
+轻量版数据在程序目录下的 `data/`，包含 SQLite、`jwt.secret`、`storage/`、`backups/`、`logs/` 和 `run/`。上传限制：轻量版单文件 5MB、单次请求 6MB；完整版单文件 20MB、单次请求 25MB；图片文件另有 5MB 校验，画布封面最大 1MB。
 
 ## 工程说明
 
@@ -198,15 +204,15 @@ Spring Boot
 
 - AI 仍处于实验阶段；单次任务最多新增 80 个节点，画布超过 5000 个节点/连线或检查点超过 32MB 时拒绝执行。
 - AI 计划执行期间画布只读，避免用户修改被检查点回退覆盖。
-- 只读分享可用，但暂不支持撤销、有效期管理和导入。
+- 只读分享带默认有效期（`SHARE_TTL_DAYS`，默认 7 天），支持手动撤销；暂不支持导入。
 - 轻量版不提供 AI、RAG、分享和注册；径向树形图超过 40 个节点时禁用，改用逻辑图。
-- 完整 AI 版需要 PostgreSQL + pgvector，不支持 SQLite；当前没有多人实时协作。
-- PostgreSQL → SQLite 迁移只包含用户、画布、节点、连线和最新快照，不迁移图片和封面。
+- 完整 AI 版需要 PostgreSQL + pgvector，不支持 SQLite；当前按单实例自托管部署设计，没有多人实时协作和多实例高可用。
+- PostgreSQL → SQLite 迁移包含用户、画布（含 revision）、节点（含 manual_size）、连线、自由元素与绑定；不迁移图片文件和封面，图片元素引用的 `asset_id` 在目标库置空。
 - 在线体验版只开放基础画布，有额度和数据保留限制，目前尚未公开。
 
 ## 路线图
 
-后续方向：提升 AI 计划的生成质量和稳定性，完善分享链接的撤销、有效期和导入，增加导入导出格式，优化超大画布下的布局和操作性能。
+后续方向：提升 AI 计划的生成质量和稳定性，完善项目导入导出格式与分享体验，优化超大画布下的布局和操作性能。
 
 ## 开发与测试
 
@@ -240,7 +246,7 @@ bash scripts/build-lite-linux.sh
 
 `restore.bat` / `./restore.sh` 会覆盖数据库和存储，并在恢复前生成一份 `pre-restore` 备份。
 
-`migrate-pg-to-sqlite.bat` / `./migrate-pg-to-sqlite.sh` 是一次性迁移工具。目标 SQLite 已有数据时需要 `-Force` / `--force`；迁移不包含图片、封面、AI 和 RAG 数据。
+`migrate-pg-to-sqlite.bat` / `./migrate-pg-to-sqlite.sh` 是一次性迁移工具。目标 SQLite 已有数据时需要 `-Force` / `--force`；迁移在提交前按表校验行数，失败会整体回滚并保留源数据；迁移不包含图片、封面、AI 和 RAG 数据。
 
 </details>
 

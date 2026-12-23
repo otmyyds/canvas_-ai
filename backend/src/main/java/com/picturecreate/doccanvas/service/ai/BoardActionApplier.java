@@ -27,6 +27,7 @@ import com.picturecreate.doccanvas.domain.Shape;
 import com.picturecreate.doccanvas.repository.BoardEdgeRepository;
 import com.picturecreate.doccanvas.repository.BoardRepository;
 import com.picturecreate.doccanvas.repository.ShapeRepository;
+import com.picturecreate.doccanvas.service.BoardRevisionService;
 
 /**
  * 画布动作落库器：校验后的动作先原子落库，再按最终图重排受影响的连通分量。
@@ -59,16 +60,18 @@ public class BoardActionApplier {
     private final AppProperties properties;
     private final ObjectMapper objectMapper;
     private final BoardLayoutCache layoutCache;
+    private final BoardRevisionService revisionService;
 
     public BoardActionApplier(ShapeRepository shapeRepository, BoardEdgeRepository edgeRepository,
             BoardRepository boardRepository, AppProperties properties, ObjectMapper objectMapper,
-            BoardLayoutCache layoutCache) {
+            BoardLayoutCache layoutCache, BoardRevisionService revisionService) {
         this.shapeRepository = shapeRepository;
         this.edgeRepository = edgeRepository;
         this.boardRepository = boardRepository;
         this.properties = properties;
         this.objectMapper = objectMapper;
         this.layoutCache = layoutCache;
+        this.revisionService = revisionService;
     }
 
     /** 用户调整同级顺序时提交的一项：连线 id + 逻辑图一级分支的目标侧 */
@@ -76,7 +79,8 @@ public class BoardActionApplier {
     }
 
     /** 手动新建节点的落库结果：新建节点 + 需要前端增量更新的节点/连线 */
-    public record CreateNodeResult(Shape created, List<Shape> changedShapes, List<BoardEdge> changedEdges) {
+    public record CreateNodeResult(Shape created, List<Shape> changedShapes, List<BoardEdge> changedEdges,
+            long revision, List<UUID> removedShapeIds, List<UUID> removedEdgeIds) {
     }
 
     /** 纳管画布上手绘的自由图形：本地 tldraw id + 节点内容
@@ -88,14 +92,35 @@ public class BoardActionApplier {
     }
 
     /** 纳管画布上手绘的自由连线：两端为本地 tldraw id */
-    public record AdoptEdge(String fromLocalId, String toLocalId) {
+    public record AdoptEdge(String localId, String fromLocalId, String toLocalId) {
     }
 
     /** 纳管结果：本地 id → 落库后的节点，供前端替换本地图形 */
     public record AdoptedNode(String localId, Shape shape) {
     }
 
-    public record AdoptionResult(List<AdoptedNode> nodes, List<BoardEdge> edges) {
+    public record AdoptionResult(List<AdoptedNode> nodes, List<BoardEdge> edges, long revision) {
+    }
+
+    /** 标题修改结果：主节点 + 标题变更后重排的分量节点 */
+    public record TitleUpdateResult(Shape shape, List<Shape> changedShapes, long revision) {
+    }
+
+    /** 删除节点结果：连带删除的节点/连线 + 删除后原地重排的剩余节点 */
+    public record DeleteResult(List<UUID> removedShapeIds, List<UUID> removedEdgeIds, List<Shape> changedShapes,
+            long revision) {
+    }
+
+    /** 调整同级顺序结果：更新后的连线 + 重排后的分量节点 */
+    public record ReorderResult(List<BoardEdge> changedEdges, List<Shape> changedShapes, long revision) {
+    }
+
+    /** 折叠/展开结果：目标节点 + 重排后的分量节点 */
+    public record CollapseResult(Shape shape, List<Shape> changedShapes, long revision) {
+    }
+
+    /** 整图整理/切换布局结果：revision + 本次可见的变更节点 */
+    public record LayoutResult(List<Shape> changedShapes, long revision) {
     }
 
     /**
@@ -180,6 +205,7 @@ public class BoardActionApplier {
         if (!createdIds.isEmpty() || !updatedIds.isEmpty()) {
             relocatedShapes = relayoutTouched(board, createdIds, updatedIds);
         }
+        revisionService.bump(board);
         return new ApplyReport(createdShapes, createdEdges, updatedShapes, deletedShapes, skipped,
                 List.copyOf(createdNodes), relocatedShapes, List.copyOf(createdEdgeList));
     }
@@ -188,16 +214,18 @@ public class BoardActionApplier {
      * 整理画布：按连通分量重新布局已有节点，不新增、不删除。
      * 显式整理允许整体重新打包，并从左上角依次排布。
      */
-    public void layoutExistingBoard(UUID boardId) {
+    public LayoutResult layoutExistingBoard(UUID boardId) {
         Board board = boardRepository.findByIdForUpdate(boardId)
                 .orElseThrow(() -> new IllegalStateException("画布不存在：" + boardId));
         Graph graph = loadGraph(boardId);
         if (graph.shapes().isEmpty()) {
-            return;
+            revisionService.bump(board);
+            return new LayoutResult(List.of(), board.getRevision());
         }
         // 获取可见节点，隐藏节点不参与
         Set<String> visible = visibleNodes(graph);
         double cursorX = MARGIN;
+        Map<UUID, Shape> changedById = new LinkedHashMap<>();
         for (List<String> component : graph.components()) {
             // 折叠节点的后代不参与布局：整块图按剩余可见节点重新打包
             List<String> shown = visibleIn(visible, component);
@@ -211,8 +239,14 @@ public class BoardActionApplier {
             double[] box = bounds(positions, sizes);
             placeComponent(graph, shown, positions, cursorX - box[0], MARGIN - box[1]);
             cursorX += (box[2] - box[0]) + GAP;
+            for (Shape shape : shapesOf(graph, shown)) {
+                changedById.put(shape.getId(), shape);
+            }
         }
-        log.info("整理画布：boardId={} 连通分量={} 节点={}", boardId, graph.components().size(), graph.shapes().size());
+        revisionService.bump(board);
+        log.info("整理画布：boardId={} 连通分量={} 节点={} 变更={}", boardId, graph.components().size(),
+                graph.shapes().size(), changedById.size());
+        return new LayoutResult(new ArrayList<>(changedById.values()), board.getRevision());
     }
 
     /**
@@ -239,7 +273,9 @@ public class BoardActionApplier {
             Shape created = shapeRepository.findById(createdId)
                     .orElseThrow(() -> new IllegalStateException("新建根节点失败：" + createdId));
             log.info("手动新建根节点：boardId={} shapeId={}", boardId, createdId);
-            return new CreateNodeResult(created, changedShapes(report, created), report.createdEdgeList());
+            long revision = boardRepository.findById(boardId).map(Board::getRevision).orElse(0L);
+            return new CreateNodeResult(created, changedShapes(report, created), report.createdEdgeList(), revision,
+                    List.of(), List.of());
         }
 
         // 只按 id 取父节点，不再 loadGraph：必须同时校验父节点属于当前画布，
@@ -270,8 +306,9 @@ public class BoardActionApplier {
                 .orElseThrow(() -> new IllegalStateException("新建节点失败：" + createdId));
         Shape parentAfter = shapeRepository.findById(parentId).orElse(parent);
         log.info("手动新建节点：boardId={} parentId={} shapeId={} level={}", boardId, parentId, createdId, level);
+        long revision = boardRepository.findById(boardId).map(Board::getRevision).orElse(0L);
         return new CreateNodeResult(created, changedShapes(report, created, parentAfter),
-                report.createdEdgeList());
+                report.createdEdgeList(), revision, List.of(), List.of());
     }
 
     /** 合并本批重排节点与额外需要同步的节点，按 id 去重并保持插入顺序 */
@@ -294,12 +331,12 @@ public class BoardActionApplier {
      * 调用方负责开启事务。
      */
     @Transactional
-    public List<UUID> deleteForUser(UUID boardId, UUID shapeId) {
+    public DeleteResult deleteForUser(UUID boardId, UUID shapeId) {
         Board board = boardRepository.findByIdForUpdate(boardId)
                 .orElseThrow(() -> new IllegalStateException("画布不存在：" + boardId));
         Graph graph = loadGraph(boardId);
         if (!graph.shapeById().containsKey(shapeId.toString())) {
-            return List.of();
+            return new DeleteResult(List.of(), List.of(), List.of(), board.getRevision());
         }
         List<String> component = componentOf(graph, shapeId.toString());
         boolean mindmap = component.stream()
@@ -312,6 +349,12 @@ public class BoardActionApplier {
         }
         Set<String> componentSet = new LinkedHashSet<>(component);
         List<UUID> deletedIds = targets.stream().map(UUID::fromString).toList();
+        Set<String> deletedSet = new LinkedHashSet<>(targets);
+        List<UUID> removedEdgeIds = graph.edges().stream()
+                .filter(edge -> deletedSet.contains(edge.getFromShapeId().toString())
+                        || deletedSet.contains(edge.getToShapeId().toString()))
+                .map(BoardEdge::getId)
+                .toList();
         // 子树可能包含上千个节点：逐条 deleteAll/deleteAllById 会先按 id 查询再逐条删除，
         // 删除大子树时非常慢；这里直接按 id 集合批量删连线与节点。
         edgeRepository.deleteByBoardIdAndEndpointIn(boardId, deletedIds);
@@ -320,6 +363,7 @@ public class BoardActionApplier {
         // 删除后分量可能拆成多块：每块按删除前的包围盒锚定，原地整理
         Graph after = loadGraph(boardId);
         Set<String> visible = visibleNodes(after);
+        Map<UUID, Shape> changedById = new LinkedHashMap<>();
         for (List<String> group : after.components()) {
             List<String> shown = visibleIn(visible, group);
             if (shown.isEmpty() || !componentSet.containsAll(group)) {
@@ -328,9 +372,13 @@ public class BoardActionApplier {
             double[] old = boundsOf(graph, shown);
             ComponentLayout layout = layoutComponent(board, after, shown);
             placeAnchored(after, shown, layout, old);
+            for (Shape shape : shapesOf(after, shown)) {
+                changedById.put(shape.getId(), shape);
+            }
         }
+        revisionService.bump(board);
         log.info("删除节点：boardId={} shapeId={} 连带删除={} mindmap={}", boardId, shapeId, deletedIds.size(), mindmap);
-        return deletedIds;
+        return new DeleteResult(deletedIds, removedEdgeIds, new ArrayList<>(changedById.values()), board.getRevision());
     }
 
     /**
@@ -339,14 +387,14 @@ public class BoardActionApplier {
      * 调用方负责开启事务。
      */
     @Transactional
-    public List<BoardEdge> reorderChildren(UUID boardId, UUID parentId, List<ChildOrder> children) {
+    public ReorderResult reorderChildren(UUID boardId, UUID parentId, List<ChildOrder> children) {
         Board board = boardRepository.findByIdForUpdate(boardId)
                 .orElseThrow(() -> new IllegalStateException("画布不存在：" + boardId));
         Shape parent = shapeRepository.findById(parentId)
                 .filter(shape -> shape.getBoardId().equals(boardId))
                 .orElseThrow(() -> new IllegalArgumentException("父节点不存在：" + parentId));
         if (children == null || children.isEmpty()) {
-            return List.of();
+            return new ReorderResult(List.of(), List.of(), board.getRevision());
         }
         Map<UUID, BoardEdge> byId = new LinkedHashMap<>();
         for (ChildOrder order : children) {
@@ -360,7 +408,7 @@ public class BoardActionApplier {
             byId.put(order.edgeId(), edge);
         }
         if (byId.isEmpty()) {
-            return List.of();
+            return new ReorderResult(List.of(), List.of(), board.getRevision());
         }
         // side 只对一级分支有意义，其余层级统一清空
         boolean rootBranches = parent.getLevel() == 0;
@@ -381,13 +429,14 @@ public class BoardActionApplier {
         Graph graph = loadGraph(boardId);
         List<String> component = visibleIn(visibleNodes(graph), componentOf(graph, parentId.toString()));
         if (component.isEmpty()) {
-            return ordered;
+            return new ReorderResult(ordered, List.of(), board.getRevision());
         }
         double[] old = boundsOf(graph, component);
         ComponentLayout layout = layoutComponent(board, graph, component);
         placeAnchored(graph, component, layout, old);
+        revisionService.bump(board);
         log.info("调整同级顺序：boardId={} parentId={} 子节点={}", boardId, parentId, ordered.size());
-        return ordered;
+        return new ReorderResult(ordered, shapesOf(graph, component), board.getRevision());
     }
 
     /**
@@ -395,28 +444,33 @@ public class BoardActionApplier {
      * 调用方负责开启事务。
      */
     @Transactional
-    public Shape setCollapsed(UUID boardId, UUID shapeId, boolean collapsed) {
+    public CollapseResult setCollapsed(UUID boardId, UUID shapeId, boolean collapsed) {
         Board board = boardRepository.findByIdForUpdate(boardId)
                 .orElseThrow(() -> new IllegalStateException("画布不存在：" + boardId));
         Shape shape = shapeRepository.findById(shapeId)
                 .filter(found -> found.getBoardId().equals(boardId))
                 .orElseThrow(() -> new IllegalArgumentException("节点不存在：" + shapeId));
         if (shape.isCollapsed() == collapsed) {
-            return shape;
+            return new CollapseResult(shape, List.of(shape), board.getRevision());
         }
         shape.collapse(collapsed);
+        revisionService.bump(board);
 
         Graph graph = loadGraph(boardId);
         List<String> component = visibleIn(visibleNodes(graph), componentOf(graph, shapeId.toString()));
         if (component.isEmpty()) {
-            return shape;
+            return new CollapseResult(shape, List.of(shape), board.getRevision());
         }
         double[] old = boundsOf(graph, component);
         ComponentLayout layout = layoutComponent(board, graph, component);
         placeAnchored(graph, component, layout, old);
         log.info("切换节点折叠：boardId={} shapeId={} collapsed={} 可见节点={}",
                 boardId, shapeId, collapsed, component.size());
-        return shape;
+        List<Shape> changed = shapesOf(graph, component);
+        if (changed.stream().noneMatch(item -> item.getId().equals(shape.getId()))) {
+            changed.add(shape);
+        }
+        return new CollapseResult(shape, changed, board.getRevision());
     }
 
     /**
@@ -425,7 +479,7 @@ public class BoardActionApplier {
      * 调用方负责开启事务。
      */
     @Transactional
-    public Shape updateTitleForUser(UUID boardId, UUID shapeId, String title, String visualJson) {
+    public TitleUpdateResult updateTitleForUser(UUID boardId, UUID shapeId, String title, String visualJson) {
         Board board = boardRepository.findByIdForUpdate(boardId)
                 .orElseThrow(() -> new IllegalStateException("画布不存在：" + boardId));
         Shape shape = shapeRepository.findById(shapeId)
@@ -435,9 +489,13 @@ public class BoardActionApplier {
         if (visualJson != null) {
             shape.applyVisual(visualJson);
         }
-        relayoutComponent(board, shapeId);
+        List<Shape> changed = new ArrayList<>(relayoutComponent(board, shapeId));
+        if (changed.stream().noneMatch(item -> item.getId().equals(shape.getId()))) {
+            changed.add(shape);
+        }
+        revisionService.bump(board);
         log.info("修改节点标题：boardId={} shapeId={} title={}", boardId, shapeId, shape.getTitle());
-        return shape;
+        return new TitleUpdateResult(shape, changed, board.getRevision());
     }
 
     /**
@@ -464,20 +522,33 @@ public class BoardActionApplier {
     }
 
     /** 只重排指定节点所在连通分量，按原包围盒锚定，避免整张画布重排 */
-    private void relayoutComponent(Board board, UUID shapeId) {
+    private List<Shape> relayoutComponent(Board board, UUID shapeId) {
         Graph graph = loadGraph(board.getId());
         String id = shapeId.toString();
         if (!graph.shapeById().containsKey(id)) {
-            return;
+            return List.of();
         }
         List<String> component = visibleIn(visibleNodes(graph), componentOf(graph, id));
         if (component.isEmpty()) {
-            return;
+            return List.of();
         }
         double[] old = boundsOf(graph, component);
         ComponentLayout layout = layoutComponent(board, graph, component);
         placeAnchored(graph, component, layout, old);
         log.info("标题变更重排分量：boardId={} shapeId={} 可见节点={}", board.getId(), shapeId, component.size());
+        return shapesOf(graph, component);
+    }
+
+    /** 按节点 id 从图中取出实体列表，保持传入顺序 */
+    private List<Shape> shapesOf(Graph graph, List<String> ids) {
+        List<Shape> result = new ArrayList<>();
+        for (String id : ids) {
+            Shape shape = graph.shapeById().get(id);
+            if (shape != null) {
+                result.add(shape);
+            }
+        }
+        return result;
     }
 
     /**
@@ -486,10 +557,10 @@ public class BoardActionApplier {
      */
     @Transactional
     public AdoptionResult adopt(UUID boardId, List<AdoptNode> nodes, List<AdoptEdge> edges) {
-        boardRepository.findByIdForUpdate(boardId)
+        Board board = boardRepository.findByIdForUpdate(boardId)
                 .orElseThrow(() -> new IllegalStateException("画布不存在：" + boardId));
         if (nodes == null || nodes.isEmpty()) {
-            return new AdoptionResult(List.of(), List.of());
+            return new AdoptionResult(List.of(), List.of(), board.getRevision());
         }
         Map<UUID, Integer> nextSortOrders = nextSortOrders(boardId);
         Map<String, Shape> createdByLocalId = new LinkedHashMap<>();
@@ -523,8 +594,9 @@ public class BoardActionApplier {
                 adoptedEdges.add(created);
             }
         }
+        revisionService.bump(board);
         log.info("纳管自由图形：boardId={} 节点={} 连线={}", boardId, adoptedNodes.size(), adoptedEdges.size());
-        return new AdoptionResult(adoptedNodes, adoptedEdges);
+        return new AdoptionResult(adoptedNodes, adoptedEdges, board.getRevision());
     }
 
     private Shape adoptNode(UUID boardId, AdoptNode node) {

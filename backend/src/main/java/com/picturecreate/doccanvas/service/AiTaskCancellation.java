@@ -7,6 +7,9 @@ import java.util.UUID;
 
 import org.springframework.stereotype.Component;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import com.picturecreate.doccanvas.domain.AiTask;
 import com.picturecreate.doccanvas.infrastructure.redis.RedisService;
 import com.picturecreate.doccanvas.repository.AiTaskRepository;
@@ -14,11 +17,13 @@ import com.picturecreate.doccanvas.service.ai.llm.TaskAbortedException;
 
 /**
  * AI 任务取消检查：DB abort_requested 与 Redis cancel key 双重标记。
- * 任务服务（中断接口）与计划执行器共用，避免执行器反向依赖任务服务。
+ * DB 是权威来源；Redis 只做快速标记，Redis 故障不能拖垮主流程。
  */
 @Profile("!lite")
 @Component
 public class AiTaskCancellation {
+
+    private static final Logger log = LoggerFactory.getLogger(AiTaskCancellation.class);
 
     private final AiTaskRepository taskRepository;
     private final RedisService redisService;
@@ -28,16 +33,28 @@ public class AiTaskCancellation {
         this.redisService = redisService;
     }
 
-    /** 中断接口写入取消标记；宁可多设不可漏设，残留标记只会让任务提前停下 */
+    /** 中断接口写入取消标记；Redis 异常只记日志，DB abort_requested 仍能保证任务停止 */
     public void markCancelled(UUID taskId) {
-        redisService.setString(cancelKey(taskId), "1", Duration.ofHours(1));
+        try {
+            redisService.setString(cancelKey(taskId), "1", Duration.ofHours(1));
+        } catch (Exception exception) {
+            log.warn("写入 Redis 取消标记失败（DB 标记仍生效）：taskId={} error={}", taskId, exception.getMessage());
+        }
     }
 
-    /** 命中任一标记即抛 TaskAbortedException，由执行器统一收尾 */
+    /** 命中任一标记即抛 TaskAbortedException；优先读 DB，Redis 异常只降级为仅看 DB */
     public void assertNotCancelled(UUID taskId) {
-        String redisFlag = redisService.getString(cancelKey(taskId));
         AiTask task = taskRepository.findById(taskId).orElseThrow();
-        if (task.isAbortRequested() || "1".equals(redisFlag)) {
+        if (task.isAbortRequested()) {
+            throw new TaskAbortedException();
+        }
+        String redisFlag = null;
+        try {
+            redisFlag = redisService.getString(cancelKey(taskId));
+        } catch (Exception exception) {
+            log.warn("读取 Redis 取消标记失败，按 DB 标记判断：taskId={} error={}", taskId, exception.getMessage());
+        }
+        if ("1".equals(redisFlag)) {
             throw new TaskAbortedException();
         }
     }

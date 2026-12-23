@@ -39,7 +39,7 @@ Linux x86_64。解压即用，不需要安装 Java、Node、PostgreSQL 或 Docke
 - 执行 ./migrate-pg-to-sqlite.sh。
 - 按提示输入 PostgreSQL JDBC URL、用户名、密码。
 - 目标 SQLite 已有数据时，执行 ./migrate-pg-to-sqlite.sh --force 清空后迁移。
-- 本次迁移用户、画布、节点、连线和快照；图片文件和封面不会迁移。
+- 本次迁移用户、画布、节点、连线、自由元素和绑定；图片文件和封面不会迁移。
 
 七、常见问题
 1. 端口被占用

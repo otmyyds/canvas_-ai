@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import com.picturecreate.doccanvas.common.Result;
 import com.picturecreate.doccanvas.service.NotFoundException;
 import com.picturecreate.doccanvas.service.QuotaExceededException;
+import com.picturecreate.doccanvas.service.RateLimitException;
 import com.picturecreate.doccanvas.service.UnauthorizedException;
 import com.picturecreate.doccanvas.service.ai.llm.ModelBusyException;
 
@@ -46,6 +47,12 @@ public class ErrorHandler {
     ResponseEntity<Result<Void>> quotaExceeded(QuotaExceededException exception) {
         log.warn("AI 配额用尽：{}", exception.getMessage());
         return error(HttpStatus.TOO_MANY_REQUESTS, safeMessage(exception.getMessage(), "今日 AI 配额已用尽，请明天再试"));
+    }
+
+    @ExceptionHandler(RateLimitException.class)
+    ResponseEntity<Result<Void>> rateLimited(RateLimitException exception) {
+        log.warn("请求被限流：{}", exception.getMessage());
+        return error(HttpStatus.TOO_MANY_REQUESTS, safeMessage(exception.getMessage(), "请求过于频繁，请稍后再试"));
     }
 
     @ExceptionHandler(IllegalStateException.class)
@@ -92,7 +99,8 @@ public class ErrorHandler {
     @ExceptionHandler(Exception.class)
     ResponseEntity<Result<Void>> generic(Exception exception) {
         log.error("服务器内部错误", exception);
-        return error(HttpStatus.INTERNAL_SERVER_ERROR, safeMessage(exception.getMessage(), "服务器内部错误，请稍后重试"));
+        // 500 只返回固定文案，不把 SQL/内部异常消息透传给前端
+        return error(HttpStatus.INTERNAL_SERVER_ERROR, "服务器内部错误，请稍后重试");
     }
 
     private ResponseEntity<Result<Void>> error(HttpStatus status, String message) {

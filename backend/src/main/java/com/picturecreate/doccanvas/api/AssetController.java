@@ -73,6 +73,7 @@ public class AssetController {
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType(content.contentType()))
                 .cacheControl(CacheControl.noCache())
+                .header("X-Content-Type-Options", "nosniff")
                 .body(content.bytes());
     }
 

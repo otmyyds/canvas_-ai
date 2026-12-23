@@ -53,12 +53,18 @@ public class JwtService {
         this.key = Keys.hmacShaKeyFor(keyBytes);
     }
 
-    public String generateAccessToken(UUID userId, String email) {
-        return generateToken(Map.of("userId", userId.toString(), "email", email), ACCESS_EXPIRATION_MS);
+    /** 解析结果：用户 id + 令牌版本（与 users.token_version 不一致即视为已吊销） */
+    public record TokenClaims(UUID userId, int tokenVersion) {
     }
 
-    public String generateRefreshToken(UUID userId) {
-        return generateToken(Map.of("userId", userId.toString(), "type", REFRESH_TYPE), REFRESH_EXPIRATION_MS);
+    public String generateAccessToken(UUID userId, String email, int tokenVersion) {
+        return generateToken(Map.of("userId", userId.toString(), "email", email, "tv", tokenVersion),
+                ACCESS_EXPIRATION_MS);
+    }
+
+    public String generateRefreshToken(UUID userId, int tokenVersion) {
+        return generateToken(Map.of("userId", userId.toString(), "type", REFRESH_TYPE, "tv", tokenVersion),
+                REFRESH_EXPIRATION_MS);
     }
 
     private String generateToken(Map<String, ?> claims, long expirationMs) {
@@ -89,27 +95,39 @@ public class JwtService {
     }
 
     /**
-     * 解析 accessToken 的用户 id：必须验签通过、未过期且不是 refreshToken。
+     * 解析 accessToken：必须验签通过、未过期、不是 refreshToken，且带令牌版本 tv。
      * 防止有效期更长的 refreshToken 被当作访问令牌调用业务接口。
      */
-    public UUID parseAccessToken(String token) {
+    public TokenClaims parseAccessToken(String token) {
         Claims claims = parseToken(token);
         if (claims == null || claims.get("type") != null) {
             return null;
         }
-        return getUserId(claims);
+        return toTokenClaims(claims);
     }
 
     /**
-     * 从 refreshToken 解析用户 id：必须验签通过、未过期且 type=refresh。
+     * 从 refreshToken 解析：必须验签通过、未过期且 type=refresh。
      * 刷新流程只信任这里解析出的 id，不接受客户端额外提交的用户标识。
      */
-    public UUID parseRefreshToken(String token) {
+    public TokenClaims parseRefreshToken(String token) {
         Claims claims = parseToken(token);
         if (claims == null || !REFRESH_TYPE.equals(claims.get("type", String.class))) {
             return null;
         }
-        return getUserId(claims);
+        return toTokenClaims(claims);
+    }
+
+    private TokenClaims toTokenClaims(Claims claims) {
+        UUID userId = getUserId(claims);
+        if (userId == null) {
+            return null;
+        }
+        Object version = claims.get("tv");
+        if (!(version instanceof Number number)) {
+            return null;
+        }
+        return new TokenClaims(userId, number.intValue());
     }
 
     private UUID getUserId(Claims claims) {

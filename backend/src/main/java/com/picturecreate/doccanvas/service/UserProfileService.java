@@ -49,11 +49,16 @@ public class UserProfileService {
                 throw new IllegalStateException("该邮箱已被其他账号使用");
             }
         });
+        boolean emailChanged = !account.getEmail().equals(email);
         account.setEmail(email);
         account.setDisplayName(request.displayName().trim());
+        if (emailChanged) {
+            // 改邮箱后旧令牌立即失效，需要重新登录
+            account.bumpTokenVersion();
+        }
         // 显式 flush，让 BaseEntity 的 @PreUpdate 刷新 updatedAt 后再组装响应
         userAccountRepository.saveAndFlush(account);
-        log.info("用户资料已更新：userId={}", account.getId());
+        log.info("用户资料已更新：userId={} emailChanged={}", account.getId(), emailChanged);
         return toResponse(account);
     }
 
@@ -66,6 +71,8 @@ public class UserProfileService {
             throw new IllegalStateException("当前密码不正确");
         }
         account.setPasswordHash(passwordEncoder.encode(request.newPassword()));
+        // 改密后旧令牌立即失效
+        account.bumpTokenVersion();
         userAccountRepository.save(account);
         log.info("用户密码已修改：userId={}", account.getId());
     }

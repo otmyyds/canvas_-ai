@@ -8,6 +8,7 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -30,13 +31,16 @@ public class BoardService {
     private final AssetRepository assetRepository;
     private final ObjectStorageService objectStorageService;
     private final BoardEditingGuard editingGuard;
+    private final BoardRevisionService revisionService;
 
     public BoardService(BoardRepository boardRepository, AssetRepository assetRepository,
-            ObjectStorageService objectStorageService, BoardEditingGuard editingGuard) {
+            ObjectStorageService objectStorageService, BoardEditingGuard editingGuard,
+            BoardRevisionService revisionService) {
         this.boardRepository = boardRepository;
         this.assetRepository = assetRepository;
         this.objectStorageService = objectStorageService;
         this.editingGuard = editingGuard;
+        this.revisionService = revisionService;
     }
 
     /**
@@ -68,17 +72,53 @@ public class BoardService {
                 .orElseThrow(() -> new NotFoundException("画布不存在"));
     }
 
-    @Transactional
-    public Board rename(UUID boardId, CurrentUser user, String title) {
-        Board board = getOwned(boardId, user);
+    /**
+     * 统一加锁入口：所有画布写操作先对 boards 行加悲观写锁，再校验归属、编辑守卫与期望版本。
+     * 加锁顺序固定为 boards → 其他表，避免与 AI 任务写入形成 AB-BA 死锁。
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Board lockOwned(UUID boardId, UUID ownerId) {
+        return boardRepository.findByIdAndOwnerIdForUpdate(boardId, ownerId)
+                .orElseThrow(() -> new NotFoundException("画布不存在"));
+    }
+
+    /** 校验客户端期望的内容版本：缺少返回 400，不匹配返回 409 */
+    public void assertRevision(Board board, Long expectedRevision) {
+        if (expectedRevision == null) {
+            throw new IllegalArgumentException("缺少 expectedRevision");
+        }
+        if (board.getRevision() != expectedRevision) {
+            throw new IllegalStateException("画布内容已被更新，请刷新后重试");
+        }
+    }
+
+    /** 加锁 + 归属 + 编辑守卫 + 期望版本校验的完整入口 */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Board lockForEdit(UUID boardId, CurrentUser user, Long expectedRevision) {
+        Board board = lockOwned(boardId, user.id());
         editingGuard.assertEditable(boardId);
-        board.rename(title == null || title.isBlank() ? board.getTitle() : title.trim());
+        assertRevision(board, expectedRevision);
         return board;
     }
 
     @Transactional
+    public Board rename(UUID boardId, CurrentUser user, String title) {
+        Board board = lockOwned(boardId, user.id());
+        editingGuard.assertEditable(boardId);
+        // 改名属于元数据修改，不递增画布内容 revision
+        board.rename(title == null || title.isBlank() ? board.getTitle() : title.trim());
+        return board;
+    }
+
+    /** 在已持有画布行锁的事务内原子递增内容版本 */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public long bumpRevision(Board board) {
+        return revisionService.bump(board);
+    }
+
+    @Transactional
     public void delete(UUID boardId, CurrentUser user) {
-        Board board = getOwned(boardId, user);
+        Board board = lockOwned(boardId, user.id());
         editingGuard.assertEditable(boardId);
         List<String> assetKeys = assetRepository
                 .findByBoardIdAndOwnerIdOrderByCreatedAtAsc(boardId, user.id())

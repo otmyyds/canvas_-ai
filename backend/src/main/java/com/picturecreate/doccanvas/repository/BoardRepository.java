@@ -1,5 +1,6 @@
 package com.picturecreate.doccanvas.repository;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -7,6 +8,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -29,6 +31,9 @@ public interface BoardRepository extends JpaRepository<Board, UUID> {
     /** 用户资料页展示的画布数量 */
     long countByOwnerId(UUID ownerId);
 
+    /** 判断某个用户下是否已有同名画布（导入新画布自动去重标题） */
+    boolean existsByOwnerIdAndTitle(UUID ownerId, String title);
+
     Optional<Board> findByIdAndOwnerId(UUID id, UUID ownerId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
@@ -38,4 +43,15 @@ public interface BoardRepository extends JpaRepository<Board, UUID> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select b from Board b where b.id = :id and b.ownerId = :ownerId")
     Optional<Board> findByIdAndOwnerIdForUpdate(@Param("id") UUID id, @Param("ownerId") UUID ownerId);
+
+    /** 数据库原子递增内容版本，避免内存旧值覆盖并发修改 */
+    @Modifying(flushAutomatically = true)
+    @Query("update Board b set b.revision = b.revision + 1 where b.id = :id")
+    int incrementRevision(@Param("id") UUID id);
+
+    @Query("select b.revision from Board b where b.id = :id")
+    Optional<Long> findRevisionById(@Param("id") UUID id);
+
+    @Query("select b.coverKey from Board b where b.coverKey is not null and b.coverKey <> ''")
+    List<String> findAllCoverKeys();
 }

@@ -35,6 +35,12 @@ public final class AiTaskStreamConstants {
     /** Stream 最大长度（自动裁剪旧消息，防止无限增长） */
     public static final int STREAM_MAX_LEN = 1000;
 
+    /** PEL 消息最小空闲时间：超过后由 XAUTOCLAIM 接管（毫秒） */
+    public static final long PEL_MIN_IDLE_MS = 60_000;
+
+    /** 两次 PEL 回收扫描的间隔（毫秒） */
+    public static final long PEL_CLAIM_INTERVAL_MS = 10_000;
+
     // ========== AI 任务 Stream 配置 ==========
 
     /** AI 任务 Stream Key */

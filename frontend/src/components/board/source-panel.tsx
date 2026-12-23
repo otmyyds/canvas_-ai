@@ -10,6 +10,8 @@ type SourcePanelProps = {
   files: SourceFile[];
   onUpload: (file: File) => Promise<void>;
   onDelete: (fileId: string) => Promise<void>;
+  /** 重建向量索引：向量化失败后的手动重试 */
+  onReindex?: (fileId: string) => Promise<void>;
 };
 
 const parseStatusText: Record<string, string> = {
@@ -19,12 +21,20 @@ const parseStatusText: Record<string, string> = {
   FAILED: "解析失败"
 };
 
-export function SourcePanel({ files, onUpload, onDelete }: SourcePanelProps) {
+const vectorStatusText: Record<string, string> = {
+  PENDING: "待向量化",
+  VECTORIZING: "向量化中",
+  READY: "可检索",
+  FAILED: "向量化失败"
+};
+
+export function SourcePanel({ files, onUpload, onDelete, onReindex }: SourcePanelProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string>();
   const [pendingDelete, setPendingDelete] = useState<SourceFile>();
   const [deleting, setDeleting] = useState(false);
+  const [reindexingId, setReindexingId] = useState<string>();
 
   async function handleFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -59,6 +69,21 @@ export function SourcePanel({ files, onUpload, onDelete }: SourcePanelProps) {
     }
   }
 
+  async function reindex(fileId: string) {
+    if (!onReindex || reindexingId) {
+      return;
+    }
+    setReindexingId(fileId);
+    setError(undefined);
+    try {
+      await onReindex(fileId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "重建索引失败");
+    } finally {
+      setReindexingId(undefined);
+    }
+  }
+
   return (
     <div className="flex flex-col">
       <div className="border-b border-ink/10 p-4">
@@ -88,10 +113,31 @@ export function SourcePanel({ files, onUpload, onDelete }: SourcePanelProps) {
             <div key={file.id} className="group flex items-start gap-2 rounded-md border border-ink/10 bg-mist p-3">
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-ink">{file.filename}</p>
-                <div className="mt-1 flex items-center gap-3 text-xs text-ink/50">
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink/50">
                   <span>{Math.ceil(file.size / 1024)} KB</span>
                   <span>{parseStatusText[file.parseStatus] ?? file.parseStatus}</span>
+                  {file.parseStatus === "READY" && file.vectorStatus ? (
+                    <span className={file.vectorStatus === "FAILED" ? "text-coral" : undefined}>
+                      {vectorStatusText[file.vectorStatus] ?? file.vectorStatus}
+                    </span>
+                  ) : null}
                 </div>
+                {file.vectorStatus === "FAILED" && file.vectorError ? (
+                  <p className="mt-1 truncate text-[11px] text-coral" title={file.vectorError}>
+                    {file.vectorError}
+                  </p>
+                ) : null}
+                {file.vectorStatus === "FAILED" && onReindex ? (
+                  <button
+                    type="button"
+                    disabled={Boolean(reindexingId)}
+                    onClick={() => void reindex(file.id)}
+                    className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline disabled:opacity-50"
+                  >
+                    {reindexingId === file.id ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                    重建索引
+                  </button>
+                ) : null}
               </div>
               <IconButton
                 className="h-7 w-7 shrink-0 text-ink/40 hover:text-coral"
