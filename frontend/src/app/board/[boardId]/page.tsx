@@ -183,10 +183,25 @@ function BoardEditor({ boardId }: { boardId: string }) {
   }, [boardId, setBoard, setEdges, setShapes, setCanvasElements, setCanvasBindings, setFiles, setTasks, setAssets]);
 
   useEffect(() => {
+    let active = true;
     setLoading(true);
     loadAll()
-      .catch((err: Error) => setError(err.message))
-      .finally(() => setLoading(false));
+      .catch((err: Error) => {
+        if (active) {
+          setError(err.message);
+        }
+        return false;
+      })
+      .finally(() => {
+        // 只有本次加载仍然有效时才结束 loading：被取代的旧 loadAll 会在 seq 校验处提前返回，
+        // 若它照样把 loading 关掉，编辑器会在 store 还留着上一个画布数据时挂载（StrictMode 双执行必现）
+        if (active) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, [loadAll]);
 
   /**
@@ -385,13 +400,15 @@ function BoardEditor({ boardId }: { boardId: string }) {
         <div className="border-b border-coral/20 bg-coral/10 px-4 py-2 text-sm text-coral">{error}</div>
       ) : null}
 
-      {loading ? (
+      {loading || board?.id !== boardId ? (
         <div className="flex flex-1 items-center justify-center text-sm text-ink/55">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           正在加载工作区
         </div>
       ) : (
         <WhiteboardEditor
+          // 每个画布一个独立编辑器实例：切画布时彻底重置 revision、水合标记等内部 ref
+          key={boardId}
           boardId={boardId}
           boardTitle={board?.title}
           edges={edges}

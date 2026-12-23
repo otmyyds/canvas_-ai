@@ -354,7 +354,15 @@ export function WhiteboardEditor({
   const prevPlanActiveRef = useRef(false);
   // 当前画布内容 revision：结构编辑 / 画布保存必须携带，响应返回后立即更新保证连续请求一致
   const boardRevisionRef = useRef<number>(boardRevision ?? 0);
-  if (boardRevision !== undefined && boardRevision > boardRevisionRef.current) {
+  // 最近一次从 store 同步过来的服务端 revision（重载完成时以此为准回写 boardRevisionRef）
+  const latestBoardRevisionRef = useRef<number | undefined>(boardRevision);
+  latestBoardRevisionRef.current = boardRevision;
+  const revisionBoardRef = useRef(boardId);
+  if (revisionBoardRef.current !== boardId) {
+    // 同一实例跨画布复用时，旧画布的 revision 不能沿用到新画布
+    revisionBoardRef.current = boardId;
+    boardRevisionRef.current = boardRevision ?? 0;
+  } else if (boardRevision !== undefined && boardRevision > boardRevisionRef.current) {
     boardRevisionRef.current = boardRevision;
   }
   // 服务端自由元素版本号（elementId -> version）：已存在元素保存时必须回传
@@ -747,11 +755,23 @@ export function WhiteboardEditor({
     deferIfEditing?: boolean;
   };
 
+  /** 只有当前画布编辑器仍挂载且已水合时才把 revision 写回全局 store，避免旧画布晚到的响应污染新画布 */
+  const notifyRevisionChange = useCallback((revision: number) => {
+    if (!mountedRef.current || hydratedBoardRef.current !== boardId) {
+      return;
+    }
+    onRevisionChange?.(revision);
+  }, [boardId, onRevisionChange]);
+
   /**
    * 应用一次手动修改增量：合并结构化数据、同步 tldraw、清理删除元素。
    * 视口裁剪下 changedShapes 里视口外的节点只更新 Zustand，不写入 tldraw。
    */
   const applyBoardMutationInternal = useCallback(async (delta: BoardMutationDelta, options: ApplyMutationOptions = {}) => {
+    // 已卸载或已切到别的画布：旧画布晚到的响应直接丢弃，不能改写新画布的 store 与 revision
+    if (!mountedRef.current || hydratedBoardRef.current !== boardId) {
+      return;
+    }
     // 乱序到达的旧响应直接丢弃，既不能覆盖较新的本地状态，也不能把 revision 写回旧值
     if (delta.revision !== undefined && delta.revision < boardRevisionRef.current) {
       return;
@@ -763,7 +783,7 @@ export function WhiteboardEditor({
     }
     if (delta.revision !== undefined) {
       boardRevisionRef.current = Math.max(boardRevisionRef.current, delta.revision);
-      onRevisionChange?.(delta.revision);
+      notifyRevisionChange(delta.revision);
       // 结构修改后 60s 空闲触发一次封面刷新
       scheduleIdleCoverRef.current();
     }
@@ -804,7 +824,7 @@ export function WhiteboardEditor({
     } finally {
       suppressEditorEventsRef.current -= 1;
     }
-  }, [boardId, mergeMutationIntoRefs, onBoardMutation, onRevisionChange, seedSyncedShapes]);
+  }, [boardId, mergeMutationIntoRefs, notifyRevisionChange, onBoardMutation, seedSyncedShapes]);
 
   /** 应用文字编辑结束后暂存的增量 */
   const flushDeferredMutation = useCallback(() => {
@@ -1235,7 +1255,7 @@ export function WhiteboardEditor({
         // 连续提交多个节点编辑时立即推进 revision，避免第二个请求仍带旧版本
         if (response.revision !== undefined) {
           boardRevisionRef.current = Math.max(boardRevisionRef.current, response.revision);
-          onRevisionChange?.(response.revision);
+          notifyRevisionChange(response.revision);
         }
         collected = combineBoardDeltas(collected, response);
       } catch (error) {
@@ -1264,7 +1284,7 @@ export function WhiteboardEditor({
     });
     shapeSavePromiseRef.current = tracked;
     return tracked;
-  }, [applyBoardMutationInternal, onRevisionChange, reportMutationError]);
+  }, [applyBoardMutationInternal, notifyRevisionChange, reportMutationError]);
 
   /** 等待所有挂起/在途的节点编辑落库（导出、导入、AI 提交前调用） */
   const flushPendingShapeEdits = useCallback(async () => {
@@ -1319,7 +1339,7 @@ export function WhiteboardEditor({
         applyServerElementVersions(response.elementVersions);
         if (response.revision !== undefined) {
           boardRevisionRef.current = Math.max(boardRevisionRef.current, response.revision);
-          onRevisionChange?.(response.revision);
+          notifyRevisionChange(response.revision);
         }
         if (editVersionRef.current === version) {
           dirtyRef.current = false;
@@ -1354,7 +1374,7 @@ export function WhiteboardEditor({
         saveInFlightRef.current = null;
       }
     }
-  }, [applyServerElementVersions, boardId, collectCanvasPayload, onRevisionChange, triggerConflictReload]);
+  }, [applyServerElementVersions, boardId, collectCanvasPayload, notifyRevisionChange, triggerConflictReload]);
 
   /** 安排下一次保存重试（指数退避，最长 30 秒） */
   const scheduleSaveRetry = useCallback(() => {
@@ -1407,6 +1427,8 @@ export function WhiteboardEditor({
     if (saveInFlightRef.current) {
       await saveInFlightRef.current;
     }
+    // 连续点新建节点会串行排队请求：退出前等队列清空，避免旧画布的新建响应在切到别的画布后才回来
+    await createQueueRef.current.catch(() => undefined);
     await flushPendingShapeEdits();
     if (dirtyRef.current || pendingSaveRef.current) {
       const saved = await saveCanvasState(true);
@@ -1449,7 +1471,7 @@ export function WhiteboardEditor({
       applyServerElementVersions(response.elementVersions);
       if (response.revision !== undefined) {
         boardRevisionRef.current = Math.max(boardRevisionRef.current, response.revision);
-        onRevisionChange?.(response.revision);
+        notifyRevisionChange(response.revision);
       }
       if (editVersionRef.current === version) {
         dirtyRef.current = false;
@@ -1471,7 +1493,7 @@ export function WhiteboardEditor({
       setMessage("画布保存失败，无法提交 AI 任务");
       throw error;
     }
-  }, [applyServerElementVersions, boardId, collectCanvasPayload, flushPendingShapeEdits, onRevisionChange,
+  }, [applyServerElementVersions, boardId, collectCanvasPayload, flushPendingShapeEdits, notifyRevisionChange,
     triggerConflictReload]);
 
   const queueSave = useCallback(() => {
@@ -1668,6 +1690,11 @@ export function WhiteboardEditor({
         lastSyncedViewportRef.current = viewport;
       } finally {
         suppressEditorEventsRef.current -= 1;
+      }
+      // 重载后服务端 revision 才是权威值：boardRevisionRef 只增不减，若残留了比服务端更高的
+      // 版本（例如误用了旧画布版本），不强制回写会导致之后所有写请求持续 409、重载后仍无法操作
+      if (latestBoardRevisionRef.current !== undefined) {
+        boardRevisionRef.current = latestBoardRevisionRef.current;
       }
       completedReloadRef.current = reloadSignal;
       if (importing) {
