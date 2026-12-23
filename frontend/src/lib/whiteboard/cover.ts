@@ -10,9 +10,13 @@ export const COVER_PADDING = 64;
 export const COVER_IDLE_DELAY_MS = 60_000;
 /** 非强制封面刷新的最小间隔，避免高频请求 */
 export const COVER_MIN_INTERVAL_MS = 30_000;
+/** 封面导出时额外纳入渲染范围（吸水合/导出边界附近的连线与部分图形） */
+export const COVER_EXPORT_MARGIN = 64;
 
 export type CoverRect = { x: number; y: number; width: number; height: number };
 export type CoverBounds = CoverRect;
+export type CoverViewport = { minX: number; minY: number; maxX: number; maxY: number };
+export type CoverAnchor = { shapeId: string | null; rect: CoverRect };
 export type CoverDecision = "skip" | "upload" | "delete";
 
 export type CoverInput = {
@@ -29,7 +33,7 @@ export type CoverInput = {
  * 3. 没有结构化节点时使用自由元素整体包围盒；
  * 4. 后端 shapes 与自由元素都为空时返回 null（空画布）。
  */
-export function chooseCoverAnchor({ shapes, edges, freeRects }: CoverInput): CoverRect | null {
+export function chooseCoverAnchorWithId({ shapes, edges, freeRects }: CoverInput): CoverAnchor | null {
   if (shapes.length === 0 && freeRects.length === 0) {
     return null;
   }
@@ -47,7 +51,10 @@ export function chooseCoverAnchor({ shapes, edges, freeRects }: CoverInput): Cov
         rightmostCenterX = centerX;
       }
     }
-    return { x: rightmost.x, y: rightmost.y, width: rightmost.width, height: rightmost.height };
+    return {
+      shapeId: rightmost.id,
+      rect: { x: rightmost.x, y: rightmost.y, width: rightmost.width, height: rightmost.height }
+    };
   }
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
@@ -64,25 +71,44 @@ export function chooseCoverAnchor({ shapes, edges, freeRects }: CoverInput): Cov
   }
   if (!Number.isFinite(minX)) {
     // 有自由元素但缺少有效几何信息：给一个稳定小区域，避免把非空画布误判成空画布
-    return { x: 0, y: 0, width: 1, height: 1 };
+    return { shapeId: null, rect: { x: 0, y: 0, width: 1, height: 1 } };
   }
-  return { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) };
+  return {
+    shapeId: null,
+    rect: { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) }
+  };
+}
+
+export function chooseCoverAnchor(input: CoverInput): CoverRect | null {
+  return chooseCoverAnchorWithId(input)?.rect ?? null;
 }
 
 /**
- * 计算固定尺寸的封面视口：以锚点中心为中心，锚点本身超过默认视口时按需扩大。
- * 返回 null 表示空画布。
+ * 以锚点中心为中心生成封面视口：至少覆盖默认视口，锚点（含四周留白）超出时等比扩大。
+ * 始终保持 16:10，与工作台卡片比例一致，避免 object-cover 裁剪掉中心节点内容。
  */
+export function coverBoundsForAnchor(
+  anchor: CoverRect,
+  minWidth = COVER_BOUNDS_WIDTH,
+  minHeight = COVER_BOUNDS_HEIGHT
+): CoverBounds {
+  const requiredWidth = Math.max(minWidth, anchor.width + COVER_PADDING * 2);
+  const requiredHeight = Math.max(minHeight, anchor.height + COVER_PADDING * 2);
+  const scale = Math.max(requiredWidth / COVER_BOUNDS_WIDTH, requiredHeight / COVER_BOUNDS_HEIGHT);
+  const width = COVER_BOUNDS_WIDTH * scale;
+  const height = COVER_BOUNDS_HEIGHT * scale;
+  const centerX = anchor.x + anchor.width / 2;
+  const centerY = anchor.y + anchor.height / 2;
+  return { x: centerX - width / 2, y: centerY - height / 2, width, height };
+}
+
+/** 计算封面视口：以稳定锚点为中心并保持 16:10，返回 null 表示空画布 */
 export function computeCoverBounds(input: CoverInput): CoverBounds | null {
   const anchor = chooseCoverAnchor(input);
   if (!anchor) {
     return null;
   }
-  const width = Math.max(COVER_BOUNDS_WIDTH, anchor.width + COVER_PADDING * 2);
-  const height = Math.max(COVER_BOUNDS_HEIGHT, anchor.height + COVER_PADDING * 2);
-  const centerX = anchor.x + anchor.width / 2;
-  const centerY = anchor.y + anchor.height / 2;
-  return { x: centerX - width / 2, y: centerY - height / 2, width, height };
+  return coverBoundsForAnchor(anchor);
 }
 
 /** 空画布判断：只看后端全量 shapes 与当前自由元素，不使用已挂载 shape 数量 */
@@ -126,4 +152,51 @@ export function decideCoverRefresh(params: {
     }
   }
   return empty ? "delete" : "upload";
+}
+
+/**
+ * 封面导出/临时水合使用的页面范围：在封面视口四周再扩 margin，
+ * 让只与封面边界相交的连线、描边和部分图形也能完整渲染。
+ */
+export function coverExportViewport(
+  bounds: CoverBounds,
+  margin = COVER_EXPORT_MARGIN
+): CoverViewport {
+  return {
+    minX: bounds.x - margin,
+    minY: bounds.y - margin,
+    maxX: bounds.x + bounds.width + margin,
+    maxY: bounds.y + bounds.height + margin
+  };
+}
+
+/** 图形矩形是否与页面范围相交（用于筛选封面导出需要传给 tldraw 的 shape id） */
+export function rectIntersectsViewport(rect: CoverRect, viewport: CoverViewport): boolean {
+  if (![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)) {
+    return false;
+  }
+  return rect.x + rect.width >= viewport.minX
+    && rect.x <= viewport.maxX
+    && rect.y + rect.height >= viewport.minY
+    && rect.y <= viewport.maxY;
+}
+
+/**
+ * 按水合后图形在 tldraw 中的真实页面包围盒修正封面视口：
+ * 始终以锚点真实中心为中心，并保证锚点四周至少有 COVER_PADDING 留白，
+ * 避免后端估算尺寸与前端实际渲染尺寸有出入时裁掉中心节点内容。
+ */
+export function fitCoverBoundsToAnchor(bounds: CoverBounds, anchor: CoverRect): CoverBounds {
+  if (![anchor.x, anchor.y, anchor.width, anchor.height].every(Number.isFinite)) {
+    return bounds;
+  }
+  const centerX = anchor.x + anchor.width / 2;
+  const centerY = anchor.y + anchor.height / 2;
+  const requiredWidth = Math.max(bounds.width, COVER_BOUNDS_WIDTH, anchor.width + COVER_PADDING * 2);
+  const requiredHeight = Math.max(bounds.height, COVER_BOUNDS_HEIGHT, anchor.height + COVER_PADDING * 2);
+  // 等比放大，保持 16:10 与卡片显示比例一致
+  const scale = Math.max(requiredWidth / COVER_BOUNDS_WIDTH, requiredHeight / COVER_BOUNDS_HEIGHT);
+  const width = COVER_BOUNDS_WIDTH * scale;
+  const height = COVER_BOUNDS_HEIGHT * scale;
+  return { x: centerX - width / 2, y: centerY - height / 2, width, height };
 }

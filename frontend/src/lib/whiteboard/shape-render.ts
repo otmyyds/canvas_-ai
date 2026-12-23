@@ -111,6 +111,11 @@ export type SyncGraphOptions = {
   contextEdges?: BoardEdge[];
   /** 只渲染与该视口相交的结构化节点，以及两端都在渲染集合内的连线 */
   viewport?: GraphViewport;
+  /**
+   * 临时水合局部区域时保留 store 中已有图形，不删除当前视口外已挂载节点；
+   * 导出完成后由调用方再按当前可见视口同步回收。
+   */
+  keepExisting?: boolean;
 };
 
 type NodeType = "geo" | "mindmap-node";
@@ -355,23 +360,26 @@ async function runSyncGraphVisuals(
     }
   }
 
-  // 移出视口或被折叠隐藏的结构化记录要主动从 tldraw store 删除，否则会常驻 DOM
-  const contextShapeIds = new Set(contextShapes.map((node) => node.id));
-  const contextEdgeIds = new Set(contextEdges.map((edge) => edge.id));
-  const viewportRemovedIds: TLShapeId[] = [];
-  for (const shape of editor.getCurrentPageShapes()) {
-    if (shape.id === editingShapeId) {
-      continue;
+  // 移出视口或被折叠隐藏的结构化记录要主动从 tldraw store 删除，否则会常驻 DOM。
+  // keepExisting 用于局部临时水合（如封面导出）：只补载目标区域图形，不清理当前视口已有节点。
+  if (!options.keepExisting) {
+    const contextShapeIds = new Set(contextShapes.map((node) => node.id));
+    const contextEdgeIds = new Set(contextEdges.map((edge) => edge.id));
+    const viewportRemovedIds: TLShapeId[] = [];
+    for (const shape of editor.getCurrentPageShapes()) {
+      if (shape.id === editingShapeId) {
+        continue;
+      }
+      const rawId = String(shape.id).replace(/^shape:/, "");
+      if (contextShapeIds.has(rawId) && !renderableNodeIds.has(rawId)) {
+        viewportRemovedIds.push(shape.id);
+      } else if (contextEdgeIds.has(rawId) && !renderableEdgeIds.has(rawId)) {
+        viewportRemovedIds.push(shape.id);
+      }
     }
-    const rawId = String(shape.id).replace(/^shape:/, "");
-    if (contextShapeIds.has(rawId) && !renderableNodeIds.has(rawId)) {
-      viewportRemovedIds.push(shape.id);
-    } else if (contextEdgeIds.has(rawId) && !renderableEdgeIds.has(rawId)) {
-      viewportRemovedIds.push(shape.id);
+    if (viewportRemovedIds.length > 0) {
+      deleteShapesForced(editor, viewportRemovedIds);
     }
-  }
-  if (viewportRemovedIds.length > 0) {
-    deleteShapesForced(editor, viewportRemovedIds);
   }
 
   shapes = shapes.filter((node) => !hidden.has(node.id) && renderableNodeIds.has(node.id));

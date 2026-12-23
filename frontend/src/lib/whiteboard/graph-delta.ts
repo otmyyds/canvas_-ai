@@ -23,3 +23,49 @@ export function mergeEdgesById(current: BoardEdge[], changed: BoardEdge[]): Boar
   }
   return [...byId.values()];
 }
+
+/** tldraw document 变更集的结构化描述（只读取用到的字段，避免依赖 tldraw 类型） */
+export type DocumentChanges = {
+  added?: Record<string, unknown>;
+  updated?: Record<string, unknown>;
+  removed?: Record<string, unknown>;
+};
+
+/**
+ * 判断一次 tldraw document 变更是否包含需要整画布保存的自由元素/绑定。
+ * 结构化节点与结构连线的修改由 PATCH /api/shapes 单独回写，不再触发多余的 PUT /canvas；
+ * 自由图形、文本、图片、手绘、自由箭头等仍走规范化画布保存。
+ */
+export function diffTouchesFreeCanvas(
+  changes: DocumentChanges | null | undefined,
+  structuredRecordIds: Set<string>
+): boolean {
+  if (!changes) {
+    return false;
+  }
+  for (const bucket of [changes.added, changes.updated, changes.removed]) {
+    if (!bucket) {
+      continue;
+    }
+    for (const value of Object.values(bucket)) {
+      if (!value || typeof value !== "object") {
+        continue;
+      }
+      const record = value as { typeName?: unknown; id?: unknown; fromId?: unknown };
+      if (record.typeName === "shape") {
+        if (typeof record.id === "string" && structuredRecordIds.has(record.id)) {
+          continue;
+        }
+        return true;
+      }
+      if (record.typeName === "binding") {
+        const fromId = typeof record.fromId === "string" ? record.fromId : "";
+        if (fromId && structuredRecordIds.has(fromId)) {
+          continue;
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}

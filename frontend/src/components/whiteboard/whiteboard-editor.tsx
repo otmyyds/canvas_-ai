@@ -78,7 +78,7 @@ import {
   setReorderCommit,
   setStructureContext
 } from "@/lib/whiteboard/logic-reorder";
-import { mergeEdgesById, mergeShapesById } from "@/lib/whiteboard/graph-delta";
+import { diffTouchesFreeCanvas, mergeEdgesById, mergeShapesById, type DocumentChanges } from "@/lib/whiteboard/graph-delta";
 import { adoptFreeStructures } from "@/lib/whiteboard/structure-adoption";
 import {
   applyInitialCamera,
@@ -87,9 +87,13 @@ import {
 } from "@/lib/whiteboard/viewport";
 import {
   COVER_IDLE_DELAY_MS,
+  chooseCoverAnchorWithId,
   computeCoverBounds,
+  coverExportViewport,
   decideCoverRefresh,
+  fitCoverBoundsToAnchor,
   isEmptyCanvas,
+  rectIntersectsViewport,
   type CoverRect
 } from "@/lib/whiteboard/cover";
 
@@ -306,6 +310,8 @@ export function WhiteboardEditor({
   const filesRef = useRef(files);
   // 当前后端结构化 shape id 集合：只有这里的 geo/mindmap 节点才走 shapes 回写与删除接口
   const backendShapeIdsRef = useRef<Set<string>>(new Set());
+  // 当前后端结构化图形的完整 record id（shape:<节点id> 与 shape:<连线id>），用于区分自由元素保存
+  const structuredRecordIdsRef = useRef<Set<string>>(new Set());
   // 曾经属于后端结构（节点/连线/资产）的 id：只清理这些 id 的残留，避免误删手绘自由元素
   const knownCanvasIdsRef = useRef<Set<string>>(new Set());
   const knownCanvasBoardRef = useRef<string>(boardId);
@@ -367,8 +373,11 @@ export function WhiteboardEditor({
   const retryAttemptRef = useRef(0);
   const scheduleSaveRetryRef = useRef<() => void>(() => undefined);
   const conflictReloadPromiseRef = useRef<Promise<void> | null>(null);
-  // 封面刷新队列：全量水合导出/封面互斥，避免互相删除对方临时水合的节点
+  // 封面刷新队列：水合导出/封面互斥，避免互相删除对方临时水合的节点
   const visualExportQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  // 导出/封面水合期间暂停视口同步，避免异步导出过程中视口裁剪把待渲染节点删掉
+  const visualExportActiveRef = useRef(0);
+  const pendingViewportSyncRef = useRef(false);
   const scheduleIdleCoverRef = useRef<() => void>(() => undefined);
   const updateCoverRef = useRef<(force?: boolean, ignoreInterval?: boolean) => Promise<void>>(() => Promise.resolve());
   // 已完成的强制重载信号值，避免同一信号重复载入（严格模式下首次被取消时可重试）
@@ -783,7 +792,9 @@ export function WhiteboardEditor({
       const viewport = renderViewportForEditor(editor);
       await syncGraphDelta(editor, syncShapes, syncEdges, merged.nextShapes, merged.nextEdges, style, {
         viewport,
-        baseline: syncedShapeRef.current
+        baseline: syncedShapeRef.current,
+        // 封面/整图导出期间只更新视口内节点，不能删除水合出来供导出的视口外节点
+        keepExisting: visualExportActiveRef.current > 0
       });
       if (!mountedRef.current || hydratedBoardRef.current !== boardId) {
         return;
@@ -811,6 +822,10 @@ export function WhiteboardEditor({
     if (!editor || !mountedRef.current || hydratedBoardRef.current !== boardId || importLockedRef.current) {
       return;
     }
+    if (visualExportActiveRef.current > 0) {
+      pendingViewportSyncRef.current = true;
+      return;
+    }
     const viewport = renderViewportForEditor(editor);
     suppressEditorEventsRef.current += 1;
     try {
@@ -831,7 +846,14 @@ export function WhiteboardEditor({
   /** 相机变化后防抖补载视口；当前视口仍在已同步缓冲范围内时跳过 */
   const scheduleViewportSync = useCallback(() => {
     const editor = editorRef.current;
-    if (!editor || !mountedRef.current || importLockedRef.current || isViewportCovered(editor)) {
+    if (!editor || !mountedRef.current || importLockedRef.current) {
+      return;
+    }
+    if (visualExportActiveRef.current > 0) {
+      pendingViewportSyncRef.current = true;
+      return;
+    }
+    if (isViewportCovered(editor)) {
       return;
     }
     if (viewportSyncTimerRef.current != null) {
@@ -839,6 +861,10 @@ export function WhiteboardEditor({
     }
     viewportSyncTimerRef.current = window.setTimeout(() => {
       viewportSyncTimerRef.current = null;
+      if (visualExportActiveRef.current > 0) {
+        pendingViewportSyncRef.current = true;
+        return;
+      }
       void syncStructuredViewport();
     }, VIEWPORT_SYNC_DELAY_MS);
   }, [isViewportCovered, syncStructuredViewport]);
@@ -900,9 +926,15 @@ export function WhiteboardEditor({
     knownFreeBindingIdsRef.current = new Set();
   }
   backendShapeIdsRef.current = new Set(shapes.map((shape) => shape.id));
+  const structuredRecordIds = new Set<string>();
   for (const shape of shapes) {
+    structuredRecordIds.add(`shape:${shape.id}`);
     knownCanvasIdsRef.current.add(shape.id);
   }
+  for (const edge of edges) {
+    structuredRecordIds.add(`shape:${edge.id}`);
+  }
+  structuredRecordIdsRef.current = structuredRecordIds;
   for (const edge of edges) {
     knownCanvasIdsRef.current.add(edge.id);
   }
@@ -932,41 +964,64 @@ export function WhiteboardEditor({
     coverHasCoverRef.current = Boolean(hasCover);
   }
 
-  /** 临时把全部结构化节点水合进 tldraw 执行整张导出/封面渲染，结束后恢复当前视口裁剪状态 */
-  const withFullCanvasHydrated = useCallback(<T,>(editor: TldrawEditor, action: () => Promise<T>): Promise<T> => {
+  /**
+   * 临时水合结构化节点后执行整张导出/封面渲染，结束后恢复当前视口裁剪状态。
+   * viewport 为 null 时水合全部节点（整张导出）；传区间时只补载该区域附近节点且保留当前视口已挂载节点，
+   * 避免大画布生成封面时把整张画布塞进 tldraw 阻塞主线程。
+   * 水合期间递增 visualExportActiveRef，阻止相机防抖/定时视口同步在异步导出时删除待渲染节点。
+   */
+  const runWithHydration = useCallback(<T,>(editor: TldrawEditor, viewport: GraphViewport | null,
+      action: () => Promise<T>): Promise<T> => {
     const run = async (): Promise<T> => {
+      if (!mountedRef.current || hydratedBoardRef.current !== boardId) {
+        return undefined as T;
+      }
       const allShapes = shapesRef.current;
       const allEdges = edgesRef.current;
       const style = layoutStyleRef.current;
+      visualExportActiveRef.current += 1;
       suppressEditorEventsRef.current += 1;
       try {
-        await syncGraphVisuals(editor, allShapes, allEdges, style);
+        await syncGraphVisuals(editor, allShapes, allEdges, style,
+          viewport ? { viewport, keepExisting: true } : {});
         return await action();
       } finally {
         try {
-          const viewport = renderViewportForEditor(editor);
-          await syncGraphVisuals(editor, allShapes, allEdges, style, {
-            viewport,
-            baseline: syncedShapeRef.current
-          });
           if (mountedRef.current && hydratedBoardRef.current === boardId) {
-            seedSyncedShapes(editor);
-            lastSyncedViewportRef.current = viewport;
+            const visibleViewport = renderViewportForEditor(editor);
+            await syncGraphVisuals(editor, allShapes, allEdges, style, {
+              viewport: visibleViewport,
+              baseline: syncedShapeRef.current
+            });
+            if (mountedRef.current && hydratedBoardRef.current === boardId) {
+              seedSyncedShapes(editor);
+              lastSyncedViewportRef.current = visibleViewport;
+            }
           }
         } finally {
           suppressEditorEventsRef.current -= 1;
+          visualExportActiveRef.current = Math.max(0, visualExportActiveRef.current - 1);
+          if (pendingViewportSyncRef.current && visualExportActiveRef.current === 0
+              && mountedRef.current && !importLockedRef.current) {
+            pendingViewportSyncRef.current = false;
+            scheduleViewportSync();
+          }
         }
       }
     };
-    // 同一时间只允许一个全量水合任务，避免两次导出/封面互相删除对方刚水合的节点
+    // 同一时间只允许一个水合任务，避免两次导出/封面互相删除对方刚水合的节点
     const next = visualExportQueueRef.current.catch(() => undefined).then(run);
     visualExportQueueRef.current = next.catch(() => undefined);
     return next;
-  }, [boardId, seedSyncedShapes]);
+  }, [boardId, scheduleViewportSync, seedSyncedShapes]);
+
+  const withFullCanvasHydrated = useCallback(<T,>(editor: TldrawEditor, action: () => Promise<T>): Promise<T> =>
+    runWithHydration(editor, null, action), [runWithHydration]);
 
   const updateCover = useCallback((force = false, ignoreInterval = false): Promise<void> => {
     const editor = editorRef.current;
-    if (!editor || hydratedBoardRef.current !== boardId || editor.getEditingShapeId() || isSubtreeDragActive(editor)) {
+    if (!editor || !mountedRef.current || hydratedBoardRef.current !== boardId
+        || editor.getEditingShapeId() || isSubtreeDragActive(editor)) {
       return Promise.resolve();
     }
     if (coverBusyRef.current) {
@@ -1011,20 +1066,56 @@ export function WhiteboardEditor({
           }
           return;
         }
-        const bounds = computeCoverBounds({ shapes: currentShapes, edges: currentEdges, freeRects });
+        const coverInput = { shapes: currentShapes, edges: currentEdges, freeRects };
+        const bounds = computeCoverBounds(coverInput);
         if (!bounds) {
           lastCoverRevisionRef.current = revision;
           return;
         }
-        // 封面口径：临时水合全部节点后，用固定视口以“最靠右的中心节点”为锚点裁剪，不再依赖当前相机/已挂载节点
-        const result = await withFullCanvasHydrated(editor, () =>
-          editor.toImage([...editor.getCurrentPageShapeIds()], {
+        const anchor = chooseCoverAnchorWithId(coverInput);
+        // 封面口径：只临时水合封面视口附近的结构化节点并保留当前视口已挂载节点，
+        // 以最靠右的中心节点真实渲染包围盒为中心裁剪，不依赖当前相机且不被视口裁剪/并发同步裁掉中心节点
+        const hydrationRegion = coverExportViewport(bounds);
+        const result = await runWithHydration(editor, hydrationRegion, async () => {
+          if (!mountedRef.current) {
+            return null;
+          }
+          const anchorShapeId = anchor?.shapeId ? createShapeId(anchor.shapeId) : null;
+          const actualAnchor = anchorShapeId ? editor.getShapePageBounds(anchorShapeId) : undefined;
+          const finalBounds = actualAnchor
+            ? fitCoverBoundsToAnchor(bounds, {
+                x: actualAnchor.minX,
+                y: actualAnchor.minY,
+                width: actualAnchor.width,
+                height: actualAnchor.height
+              })
+            : bounds;
+          const exportViewport = coverExportViewport(finalBounds);
+          const exportIds = editor.getCurrentPageShapes()
+            .filter((shape) => {
+              const pageBounds = editor.getShapePageBounds(shape.id);
+              return pageBounds !== undefined
+                && rectIntersectsViewport(
+                  { x: pageBounds.minX, y: pageBounds.minY, width: pageBounds.width, height: pageBounds.height },
+                  exportViewport
+                );
+            })
+            .map((shape) => shape.id);
+          if (exportIds.length === 0) {
+            return null;
+          }
+          return editor.toImage(exportIds, {
             format: "png",
             pixelRatio: 1,
             background: true,
-            bounds: new Box(bounds.x, bounds.y, bounds.width, bounds.height)
-          })
-        );
+            bounds: new Box(finalBounds.x, finalBounds.y, finalBounds.width, finalBounds.height),
+            padding: 0
+          });
+        });
+        if (!result) {
+          lastCoverRevisionRef.current = revision;
+          return;
+        }
         const bitmap = await createImageBitmap(result.blob);
         const scale = Math.min(1, 640 / bitmap.width, 400 / bitmap.height);
         const canvas = document.createElement("canvas");
@@ -1063,7 +1154,7 @@ export function WhiteboardEditor({
     })();
     coverPromiseRef.current = task;
     return task;
-  }, [boardId, collectFreeElementRects, withFullCanvasHydrated]);
+  }, [boardId, collectFreeElementRects, runWithHydration]);
   updateCoverRef.current = updateCover;
 
   /** 最后一次编辑/保存后空闲 60s 再刷新封面（期间有新编辑会重新计时） */
@@ -1288,7 +1379,8 @@ export function WhiteboardEditor({
 
   /**
    * 退出画布：等待保存与节点编辑落库，返回是否成功（失败由父组件弹确认阻止离开）。
-   * 封面改为后台任务，不阻塞路由跳转；退出时按 revision 判断是否需要刷新封面。
+   * 退出属于事件驱动刷新，按 revision 判断且不受最小间隔限制；
+   * 封面按封面区域局部渲染，等待完成可确保编辑器仍挂载时提取样式，工作台也能拿到最新封面。
    */
   const flushForExit = useCallback(async (): Promise<boolean> => {
     if (saveTimerRef.current) {
@@ -1299,6 +1391,15 @@ export function WhiteboardEditor({
       window.clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
+    if (viewportSyncTimerRef.current != null) {
+      window.clearTimeout(viewportSyncTimerRef.current);
+      viewportSyncTimerRef.current = null;
+    }
+    if (idleCoverTimerRef.current != null) {
+      window.clearTimeout(idleCoverTimerRef.current);
+      idleCoverTimerRef.current = null;
+    }
+    pendingViewportSyncRef.current = false;
     const editor = editorRef.current;
     if (!editor) {
       return true;
@@ -1313,8 +1414,8 @@ export function WhiteboardEditor({
         return false;
       }
     }
-    // 封面不阻塞路由跳转；退出属于事件驱动刷新，按 revision 判断且不受最小间隔限制
-    void updateCover(false, true).catch(() => undefined);
+    // 退出属于事件驱动刷新，按 revision 判断且不受最小间隔限制
+    await updateCover(false, true).catch(() => undefined);
     return true;
   }, [flushPendingShapeEdits, saveCanvasState, updateCover]);
 
@@ -1605,8 +1706,10 @@ export function WhiteboardEditor({
     void updateCover(false, true);
   }, [boardId, coverSignal, editorReady, updateCover]);
 
-  // 卸载时清理自动保存重试与空闲封面定时器
+  // 卸载时清理自动保存重试、视口补载与空闲封面定时器，并标记组件已卸载
   useEffect(() => () => {
+    mountedRef.current = false;
+    pendingViewportSyncRef.current = false;
     if (retryTimerRef.current != null) {
       window.clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
@@ -1614,6 +1717,10 @@ export function WhiteboardEditor({
     if (idleCoverTimerRef.current != null) {
       window.clearTimeout(idleCoverTimerRef.current);
       idleCoverTimerRef.current = null;
+    }
+    if (viewportSyncTimerRef.current != null) {
+      window.clearTimeout(viewportSyncTimerRef.current);
+      viewportSyncTimerRef.current = null;
     }
   }, []);
 
@@ -1623,7 +1730,8 @@ export function WhiteboardEditor({
       return;
     }
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (dirtyRef.current || pendingSaveRef.current || saveInFlightRef.current) {
+      if (dirtyRef.current || pendingSaveRef.current || saveInFlightRef.current
+          || pendingShapeSyncRef.current.size > 0 || shapeSavePromiseRef.current) {
         event.preventDefault();
         event.returnValue = "";
       }
@@ -1677,7 +1785,8 @@ export function WhiteboardEditor({
         const viewport = renderViewportForEditor(editor);
         synced = await syncGraphVisuals(editor, shapes, edges, layoutStyleRef.current, {
           updateExisting: false,
-          viewport
+          viewport,
+          keepExisting: visualExportActiveRef.current > 0
         });
         if (cancelled || !mountedRef.current) {
           return;
@@ -1752,7 +1861,8 @@ export function WhiteboardEditor({
         const viewport = renderViewportForEditor(editor);
         updated = await syncGraphVisuals(editor, shapes, edges, layoutStyleRef.current, {
           baseline: syncedShapeRef.current,
-          viewport
+          viewport,
+          keepExisting: visualExportActiveRef.current > 0
         });
         if (cancelled || !mountedRef.current) {
           return;
@@ -1794,8 +1904,12 @@ export function WhiteboardEditor({
   }, [clearSignal, editorReady, queueSave]);
 
   useEffect(() => {
-    const unlisten = store.listen(() => {
+    const unlisten = store.listen((entry) => {
       if (!mountedRef.current || suppressEditorEventsRef.current > 0) {
+        return;
+      }
+      // 结构化节点拖拽/改字由 PATCH /api/shapes 单独回写；没有自由元素变化时不排多余的整画布保存
+      if (!diffTouchesFreeCanvas(entry.changes as DocumentChanges, structuredRecordIdsRef.current)) {
         return;
       }
       queueSave();
