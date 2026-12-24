@@ -314,24 +314,28 @@ public class BoardProjectService {
         }
         try {
             JsonNode root = objectMapper.readTree(oldJson);
-            JsonNode nodes = root == null ? null : root.get("nodes");
+            if (!(root instanceof ObjectNode obj)) {
+                return null;
+            }
+            // signature 由全部真实节点/连线 UUID 拼接而成，且导入时会按新 id 重新计算，导出直接省略
+            obj.remove("signature");
+            JsonNode nodes = obj.get("nodes");
             if (nodes != null && nodes.isArray()) {
                 for (JsonNode node : nodes) {
-                    if (node instanceof ObjectNode obj) {
-                        String idText = obj.path("id").asText("");
+                    if (node instanceof ObjectNode nodeObj) {
+                        String idText = nodeObj.path("id").asText("");
                         try {
                             String alias = idAlias.get(UUID.fromString(idText));
                             if (alias != null) {
-                                obj.put("id", alias);
+                                nodeObj.put("id", alias);
                             }
                         } catch (IllegalArgumentException ignored) {
                             // 非 UUID 节点 id 保持原样
                         }
                     }
                 }
-                return objectMapper.writeValueAsString(root);
             }
-            return objectMapper.writeValueAsString(root);
+            return objectMapper.writeValueAsString(obj);
         } catch (Exception exception) {
             log.warn("导出时替换 radialLayout 节点序号失败，已省略记忆布局: {}", exception.getMessage());
             return null;
