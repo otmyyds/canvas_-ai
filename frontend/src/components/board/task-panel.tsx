@@ -95,6 +95,8 @@ function loadPanelOpen(): boolean {
 type PersistedMessage = {
   role: "user" | "assistant";
   content: string;
+  /** 轻量任务卡快照，让刷新后历史对话中的任务卡和工作日志依然完整保留 */
+  task?: AiTask;
 };
 
 function loadSession(boardId: string): ChatMessage[] {
@@ -104,10 +106,27 @@ function loadSession(boardId: string): ChatMessage[] {
       return [];
     }
     const list = JSON.parse(raw) as PersistedMessage[];
-    return list.map((m) => ({ role: m.role, content: m.content }));
+    return list
+      .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+      .map((m) => ({ role: m.role, content: m.content, ...(m.task ? { task: m.task } : {}) }));
   } catch {
     return [];
   }
+}
+
+/** 精简任务卡快照字段，避免 localStorage 膨胀，同时保留完整 workLogs 供刷新后回看 */
+function toTaskSnapshot(task: AiTask): AiTask {
+  return {
+    ...task,
+    steps: task.steps.map((s) => ({
+      ...s,
+      workLogs: s.workLogs ? s.workLogs.slice(-80) : undefined,
+    })),
+  };
+}
+
+function taskIdsOf(messages: ChatMessage[]): Set<string> {
+  return new Set(messages.map((m) => m.task?.id).filter((id): id is string => Boolean(id)));
 }
 
 /**
@@ -135,7 +154,8 @@ function loadSession(boardId: string): ChatMessage[] {
  * @param onAbortTask 中断任务回调
  */
 export function TaskPanel({ boardId, tasks, connection, onAssist, onAbortTask, selectionCount = 0 }: TaskPanelProps) {
-  const [messages, setMessages] = useState<ChatMessage[]>(() => loadSession(boardId));
+  const [initialSession] = useState<ChatMessage[]>(() => loadSession(boardId));
+  const [messages, setMessages] = useState<ChatMessage[]>(initialSession);
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
@@ -143,20 +163,23 @@ export function TaskPanel({ boardId, tasks, connection, onAssist, onAbortTask, s
   const [open, setOpen] = useState(() => (typeof window === "undefined" ? true : loadPanelOpen()));
   const listRef = useRef<HTMLDivElement>(null);
   const activeTask = useMemo(() => tasks.find((task) => activeStatuses.has(task.status)), [tasks]);
-  // 已展示的任务 id，避免任务重复出现
-  const shownTaskIdsRef = useRef<Set<string>>(new Set());
+  // 已展示的任务 id（含从历史会话恢复的任务卡），避免刷新或切换画布后任务卡重复追加
+  const shownTaskIdsRef = useRef<Set<string>>(taskIdsOf(initialSession));
 
-  // 切换画布时重置会话
+  // 切换画布时重置会话（连同该画布已持久化的任务卡 id 一起恢复，防止重复追加）
   useEffect(() => {
-    setMessages(loadSession(boardId));
-    shownTaskIdsRef.current = new Set();
+    const loaded = loadSession(boardId);
+    setMessages(loaded);
+    shownTaskIdsRef.current = taskIdsOf(loaded);
   }, [boardId]);
 
-  // 持久化消息（仅持久化 user/assistant 文本，任务卡不持久化）
+  // 持久化最近 60 条消息（含任务卡与工作日志快照），刷新后对话与 AI 工作过程依然完整
   useEffect(() => {
-    const persisted: PersistedMessage[] = messages
-      .filter((m) => !m.task)
-      .map((m) => ({ role: m.role, content: m.content }));
+    const persisted: PersistedMessage[] = messages.slice(-60).map((m) => ({
+      role: m.role,
+      content: m.content,
+      ...(m.task ? { task: toTaskSnapshot(m.task) } : {}),
+    }));
     try {
       window.localStorage.setItem(sessionKey(boardId), JSON.stringify(persisted));
     } catch {
@@ -409,7 +432,24 @@ function TaskCard({ task, onAbort }: { task: AiTask; onAbort: (taskId: string) =
                 {step.description ? (
                   <p className="mt-0.5 text-[11px] leading-4 text-ink/50">{step.description}</p>
                 ) : null}
-                {step.status === "RUNNING" && step.message ? (
+                {step.workLogs && step.workLogs.length > 0 ? (
+                  <ul className="mt-1 space-y-0.5 border-l border-ink/15 pl-2">
+                    {step.workLogs.map((logLine, idx) => {
+                      const isLatestRunning =
+                        step.status === "RUNNING" && idx === step.workLogs!.length - 1;
+                      return (
+                        <li
+                          key={`${step.id}-worklog-${idx}`}
+                          className={`break-words text-[11px] leading-4 ${
+                            isLatestRunning ? "animate-pulse text-accent" : "text-ink/60"
+                          }`}
+                        >
+                          {logLine}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : step.status === "RUNNING" && step.message ? (
                   <p className="mt-0.5 animate-pulse text-[11px] leading-4 text-accent">{step.message}</p>
                 ) : null}
                 {step.status === "DONE" && step.resultMessage ? (

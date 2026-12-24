@@ -59,6 +59,7 @@ public final class AiTaskDtos {
             AiTaskStepStatus status,
             int progress,
             String message,
+            List<String> workLogs,
             String resultMessage,
             String errorMessage,
             Instant startedAt,
@@ -67,7 +68,7 @@ public final class AiTaskDtos {
 
         public static AiTaskStepResponse from(AiTaskStep step) {
             return new AiTaskStepResponse(step.getId(), step.getSeq(), step.getStepType(), step.getTitle(),
-                    step.getDescription(), step.getStatus(), step.getProgress(), step.getMessage(),
+                    step.getDescription(), step.getStatus(), step.getProgress(), step.getMessage(), step.getWorkLogs(),
                     step.getResultMessage(), step.getErrorMessage(), step.getStartedAt(), step.getFinishedAt(),
                     step.getCreatedAt());
         }

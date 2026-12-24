@@ -219,6 +219,8 @@ export type AiTaskStep = {
   status: AiTaskStepStatus;
   progress: number;
   message?: string;
+  /** 步骤执行过程中的完整工作日志（按时间顺序追加，完成后保留） */
+  workLogs?: string[];
   /** 完成后的实际效果说明 */
   resultMessage?: string;
   /** 失败原因 */

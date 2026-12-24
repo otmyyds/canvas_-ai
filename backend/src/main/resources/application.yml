@@ -149,7 +149,7 @@ app:
       branch-per-user-parallelism: ${AI_AGENT_BRANCH_PER_USER_PARALLELISM:2}
       branch-max-model-calls: ${AI_AGENT_BRANCH_MAX_MODEL_CALLS:4}
       branch-max-tool-calls: ${AI_AGENT_BRANCH_MAX_TOOL_CALLS:8}
-      branch-max-tokens: ${AI_AGENT_BRANCH_MAX_TOKENS:20000}
+      branch-max-tokens: ${AI_AGENT_BRANCH_MAX_TOKENS:2000000}
       branch-max-children: ${AI_AGENT_BRANCH_MAX_CHILDREN:5}
       branch-max-duration-seconds: ${AI_AGENT_BRANCH_MAX_DURATION_SECONDS:90}
       # 树型大图委派：Supervisor 拆分分支，BranchWorker 并行展开
@@ -173,7 +173,7 @@ app:
     layout:
       radial-max-nodes: ${AI_LAYOUT_RADIAL_MAX_NODES:40}
     quota:
-      daily-tokens-per-user: ${AI_QUOTA_DAILY_TOKENS_PER_USER:200000}
+      daily-tokens-per-user: ${AI_QUOTA_DAILY_TOKENS_PER_USER:2000000}
       daily-tasks-per-user: ${AI_QUOTA_DAILY_TASKS_PER_USER:30}
       # 全站每日预算熔断（0 表示不限制）
       daily-global-tasks: ${AI_QUOTA_DAILY_GLOBAL_TASKS:300}

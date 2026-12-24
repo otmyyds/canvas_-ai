@@ -69,6 +69,8 @@ import com.picturecreate.doccanvas.service.ai.llm.TaskRuntime;
 public class AgentPlanExecutor {
 
     private static final Logger log = LoggerFactory.getLogger(AgentPlanExecutor.class);
+    /** 保护并行分支同时向同一任务步骤追加 workLogs 时的读-改-写原子性 */
+    private final Object workLogLock = new Object();
 
     private final AiTaskRepository taskRepository;
     private final AiTaskStepRepository stepRepository;
@@ -164,8 +166,9 @@ public class AgentPlanExecutor {
         TaskRuntime runtime = TaskRuntime.start(task.getId(), config.maxModelCalls(), config.maxToolCalls(),
                 config.maxDurationSeconds(), config.maxTotalTokens(),
                 () -> cancellation.assertNotCancelled(task.getId()),
-                (progressMessage, percent) -> reportProgress(task, activeIndex.get(), total, percent,
-                        progressMessage, workerId));
+                (progressMessage, percent) -> reportProgress(task,
+                        steps.get(Math.min(Math.max(0, activeIndex.get()), steps.size() - 1)).getId(),
+                        activeIndex.get(), total, percent, progressMessage, workerId));
         List<String> pendingPurgeKeys = new ArrayList<>();
         List<String> createdAssetKeys = new ArrayList<>();
         // 新建节点信息汇总进会话摘要，下一轮才能按“第 N 个分支”定位到真实节点
@@ -622,17 +625,40 @@ public class AgentPlanExecutor {
     }
 
     /** 步骤内百分比换算为计划级进度；进度上报失败不影响执行 */
-    private void reportProgress(AiTask task, int index, int total, int percent, String message, String workerId) {
+    private void reportProgress(AiTask task, UUID stepId, int index, int total, int percent, String message,
+            String workerId) {
+        if (message == null || message.isBlank()) {
+            return;
+        }
+        String safeMessage = abbreviate(message.trim(), 240);
         int planProgress = Math.min(99, (index * 100 + Math.max(0, Math.min(percent, 100))) / total);
         boolean updated = false;
         try {
-            updated = updateTaskProgress(task.getId(), workerId, planProgress, message);
+            updated = updateTaskProgress(task.getId(), workerId, planProgress, safeMessage);
         } catch (RuntimeException exception) {
             log.warn("更新任务进度失败：taskId={} error={}", task.getId(), exception.getMessage());
         }
+        appendWorkLogQuietly(stepId, safeMessage);
         if (updated) {
             eventPublisher.publishQuietly(task.getBoardId(), task.getId(),
-                    TaskEvent.progress(task.getId(), task.getBoardId(), planProgress, message));
+                    TaskEvent.progress(task.getId(), task.getBoardId(), planProgress, safeMessage));
+        }
+    }
+
+    /** 把一条工作过程信息追加到当前步骤的 workLogs，失败不影响任务主流程 */
+    private void appendWorkLogQuietly(UUID stepId, String message) {
+        if (stepId == null || message == null || message.isBlank()) {
+            return;
+        }
+        try {
+            synchronized (workLogLock) {
+                stepRepository.findById(stepId).ifPresent(step -> {
+                    step.appendWorkLog(message);
+                    stepRepository.save(step);
+                });
+            }
+        } catch (RuntimeException exception) {
+            log.warn("追加步骤工作日志失败：stepId={} error={}", stepId, exception.getMessage());
         }
     }
 

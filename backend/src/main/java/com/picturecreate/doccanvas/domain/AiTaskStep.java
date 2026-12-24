@@ -1,7 +1,12 @@
 package com.picturecreate.doccanvas.domain;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -59,6 +64,16 @@ public class AiTaskStep extends BaseEntity {
     /** 步骤完成后的效果说明（如"新增 18 个节点、17 条连线"） */
     @Column(name = "result_message", columnDefinition = "text")
     private String resultMessage;
+
+    /** 步骤执行过程中的工作日志 JSON 数组字符串（按顺序追加，不覆盖历史） */
+    @Column(name = "work_logs", columnDefinition = "text")
+    private String workLogs;
+
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() { };
+    /** 单个步骤最多保留的工作日志条数，超出时丢弃最旧的，避免长任务列无限膨胀 */
+    private static final int MAX_WORK_LOGS = 80;
+    private static final int MAX_WORK_LOG_LENGTH = 200;
 
     /** 步骤失败原因 */
     @Column(name = "error_message", length = 1000)
@@ -145,6 +160,49 @@ public class AiTaskStep extends BaseEntity {
     public void update(int progress, String message) {
         this.progress = Math.max(0, Math.min(progress, 100));
         this.message = message;
+    }
+
+    /** 返回步骤的工作日志列表（按时间顺序） */
+    public List<String> getWorkLogs() {
+        if (workLogs == null || workLogs.isBlank()) {
+            return List.of();
+        }
+        try {
+            List<String> parsed = JSON.readValue(workLogs, STRING_LIST);
+            return parsed == null ? List.of() : parsed;
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    /**
+     * 追加一条工作日志（相邻重复内容忽略），同时把步骤最新进度消息更新为这条内容。
+     * 历史日志不覆盖、不丢弃，供前端在步骤卡中完整展示。
+     */
+    public void appendWorkLog(String entry) {
+        if (entry == null || entry.isBlank()) {
+            return;
+        }
+        String trimmed = entry.trim();
+        if (trimmed.length() > MAX_WORK_LOG_LENGTH) {
+            trimmed = trimmed.substring(0, MAX_WORK_LOG_LENGTH) + "……";
+        }
+        List<String> list = new ArrayList<>(getWorkLogs());
+        if (!list.isEmpty() && list.get(list.size() - 1).equals(trimmed)) {
+            this.message = trimmed;
+            return;
+        }
+        list.add(trimmed);
+        while (list.size() > MAX_WORK_LOGS) {
+            list.remove(0);
+        }
+        try {
+            this.workLogs = JSON.writeValueAsString(list);
+            this.message = trimmed;
+        } catch (Exception ignored) {
+            // JSON 序列化纯字符串列表几乎不会失败，失败时仅不影响原有进度 message
+            this.message = trimmed;
+        }
     }
 
     public void done(String resultMessage) {
