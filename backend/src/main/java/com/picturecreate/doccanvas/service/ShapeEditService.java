@@ -75,16 +75,16 @@ public class ShapeEditService {
     /** 修改节点标题：按新文字重算尺寸并只重排所属分量，不重排整张画布 */
     @Transactional
     public TitleUpdateResult updateTitle(UUID boardId, CurrentUser user, Long expectedRevision, UUID shapeId,
-            String title, String visualJson) {
+            String title, String visualJson, double width, double height) {
         boardService.lockForEdit(boardId, user, expectedRevision);
-        return actionApplier.updateTitleForUser(boardId, shapeId, title, visualJson);
+        return actionApplier.updateTitleForUser(boardId, shapeId, title, visualJson, width, height);
     }
 
-    /** 字段编辑结果：保存后的节点 + 最新 revision */
-    public record FieldUpdateResult(Shape shape, long revision) {
+    /** 字段编辑结果：保存后的节点 + 需要同步的变更节点（逻辑图改尺寸会重排分量）+ 最新 revision */
+    public record FieldUpdateResult(Shape shape, List<Shape> changedShapes, long revision) {
     }
 
-    /** 普通字段编辑：拖动、改色、改尺寸，不触发布局；AI 计划期间拒绝写入 */
+    /** 普通字段编辑：拖动、改色、改尺寸，普通节点不触发布局；逻辑图 fork 节点改尺寸后重排分量保持连线间距 */
     @Transactional
     public FieldUpdateResult updateFields(UUID boardId, CurrentUser user, Long expectedRevision, UUID shapeId,
             String title, double x, double y, double width, double height, String visualJson) {
@@ -97,16 +97,21 @@ public class ShapeEditService {
         double oldHeight = shape.getHeight();
         shape.applyUserEdit(title, x, y, width, height);
         boolean sizeChanged = Math.abs(oldWidth - width) > 0.01 || Math.abs(oldHeight - height) > 0.01;
+        List<Shape> changedShapes = List.of();
         if (sizeChanged) {
             shape.markManualSize(true);
-            actionApplier.clampManualForkSize(boardId, shape);
+            changedShapes = actionApplier.applyManualForkResize(boardId, shape);
         }
         if (visualJson != null) {
             shape.applyVisual(visualJson);
         }
         Shape saved = shapeRepository.save(shape);
         long revision = boardService.bumpRevision(board);
-        return new FieldUpdateResult(saved, revision);
+        List<Shape> responseShapes = new ArrayList<>(changedShapes);
+        if (responseShapes.stream().noneMatch(item -> item.getId().equals(saved.getId()))) {
+            responseShapes.add(saved);
+        }
+        return new FieldUpdateResult(saved, responseShapes, revision);
     }
 
     /** 调整同级顺序（逻辑图一级分支同时提交左右侧），重排该分量 */

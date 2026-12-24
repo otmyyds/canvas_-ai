@@ -1,5 +1,6 @@
+import { useRef } from "react";
 import { T } from "@tldraw/validate";
-import { resizeBox } from "@tldraw/editor";
+import { Vec, resizeBox } from "@tldraw/editor";
 import type { TLResizeInfo } from "@tldraw/editor";
 import {
   BaseBoxShapeUtil,
@@ -14,12 +15,18 @@ import {
   ShapeUtil,
   SVGContainer,
   TEXT_PROPS,
+  TldrawSelectionForeground,
   createBindingId,
   defaultBindingUtils,
   defaultShapeUtils,
+  getCursor,
   renderHtmlFromRichTextForMeasurement,
   renderPlaintextFromRichText,
+  toDomPrecision,
   useDefaultColorTheme,
+  useEditor,
+  useSelectionEvents,
+  useTransform,
   useValue
 } from "tldraw";
 import type {
@@ -28,6 +35,7 @@ import type {
   TLBaseBinding,
   TLBaseShape,
   TLRichText,
+  TLSelectionForegroundProps,
   TLShapeId,
   TLShapePartial
 } from "tldraw";
@@ -38,6 +46,10 @@ import {
   showReorderIndicator
 } from "@/lib/whiteboard/logic-reorder";
 import type { ReorderPlan } from "@/lib/whiteboard/logic-reorder";
+import {
+  computeLogicEdgeGeometry,
+  isCollapsedLogicEdge
+} from "@/lib/whiteboard/logic-edge-geometry";
 
 /**
  * 逻辑图（Freeplane fork 风格）专用的自定义图形：
@@ -50,16 +62,19 @@ import type { ReorderPlan } from "@/lib/whiteboard/logic-reorder";
 const FORK_FONT_SIZE = 22;
 const FORK_LINE_HEIGHT = TEXT_PROPS.lineHeight;
 const FORK_PADDING = 8;
-/** 手动调整时每边最大留白 16px，边框不能无限拉大 */
+/** 手动调整时每边最大留白 16px（宽高共用），边框始终贴近文字 */
 const FORK_MAX_PADDING = 16;
-const FORK_MAX_WIDTH = 360;
+/** 手动收缩时允许拖到的最小宽度，文字按新宽度自动折行 */
 const FORK_MIN_WIDTH = 40;
 const FORK_MIN_HEIGHT = 30;
-/** 贝塞尔控制点水平偏移，对齐 Freeplane 的 XCTRL / CHILD_XCTRL */
-const PARENT_CTRL = 12;
-const CHILD_CTRL = 20;
 /** 连线固定颜色（Freeplane 默认边色） */
 const EDGE_COLOR = "#808080";
+/**
+ * 改宽预览单帧允许移动的节点上限：
+ * 超过后只移动直接子节点，避免整棵大树逐帧更新拖慢拖拽；
+ * 松手后由后端一次性重排并同步最终位置。
+ */
+const RESIZE_PREVIEW_MAX_NODES = 200;
 
 const richTextValidator = T.object({ type: T.string, content: T.arrayOf(T.unknown) });
 
@@ -99,6 +114,7 @@ function MindmapNodeLabel({ editor, shape }: { editor: TldrawEditor; shape: Mind
     [editor, shape.id]
   );
   return (
+    // 折行后各行左对齐：短行居中会和上一行错开，左对齐才能贴着上一行继续排
     <RichTextLabel
       shapeId={shape.id}
       type={shape.type}
@@ -106,7 +122,7 @@ function MindmapNodeLabel({ editor, shape }: { editor: TldrawEditor; shape: Mind
       fontSize={FORK_FONT_SIZE}
       lineHeight={FORK_LINE_HEIGHT}
       padding={FORK_PADDING}
-      align="middle"
+      align="start"
       verticalAlign="middle"
       richText={shape.props.richText}
       isSelected={isSelected}
@@ -114,6 +130,162 @@ function MindmapNodeLabel({ editor, shape }: { editor: TldrawEditor; shape: Mind
       wrap
     />
   );
+}
+
+/**
+ * 逻辑图 fork 节点只允许左右边框横向缩放：
+ * tldraw 的缩放手柄没有按手柄粒度的开关，这里对单选 mindmap-node 渲染一套精简的选择前景：
+ * 只保留选中描边和左右两条缩放热区（竖直方向避开四角），去掉上下边框、四角和旋转手柄。
+ * 其余图形（geo/arrow 等）及多选仍走 tldraw 默认前景。
+ */
+const FORK_EDGE_CLEARANCE_RATIO = 1.5;
+/** 左右缩放热区至少保留的屏幕高度（px），避免节点很矮时热区完全消失 */
+const FORK_EDGE_MIN_SCREEN_HEIGHT = 4;
+
+/**
+ * 逻辑图节点只在远离父节点的一侧提供缩放热区：
+ * 后端布局按固定列对齐节点，非根节点拖靠近父节点的一侧松手后位置会被重排回列上，
+ * 只保留朝子树方向伸出的手柄，拖动结果与重排结果一致（根节点两侧都保留）。
+ */
+function resolveForkHandleSides(editor: TldrawEditor, shapeId: TLShapeId): { left: boolean; right: boolean } {
+  const bindings = editor.getBindingsToShape<MindmapEdgeBinding>(shapeId, "mindmap-edge");
+  const endBinding = bindings.find((binding) => binding.props.terminal === "end");
+  if (!endBinding) {
+    return { left: true, right: true };
+  }
+  const edgeBindings = editor.getBindingsFromShape<MindmapEdgeBinding>(endBinding.fromId, "mindmap-edge");
+  const startBinding = edgeBindings.find((binding) => binding.props.terminal === "start");
+  if (!startBinding) {
+    return { left: true, right: true };
+  }
+  const nodeBounds = editor.getShapePageBounds(shapeId);
+  const parentBounds = editor.getShapePageBounds(startBinding.toId);
+  if (!nodeBounds || !parentBounds) {
+    return { left: true, right: true };
+  }
+  return nodeBounds.center.x >= parentBounds.center.x
+    ? { left: false, right: true }
+    : { left: true, right: false };
+}
+
+function LogicForkSelectionForeground({ bounds }: TLSelectionForegroundProps) {
+  const editor = useEditor();
+  const rSvg = useRef<SVGGElement>(null);
+  const leftEvents = useSelectionEvents("left");
+  const rightEvents = useSelectionEvents("right");
+  const view = useValue(
+    "logic-fork-selection",
+    () => {
+      const instance = editor.getInstanceState();
+      const only = editor.getOnlySelectedShape();
+      return {
+        zoom: editor.getZoomLevel(),
+        rotation: editor.getSelectionRotation(),
+        isDefaultCursor: instance.cursor.type === "default",
+        isCoarsePointer: instance.isCoarsePointer,
+        isChangingStyle: instance.isChangingStyle,
+        isReadonly: editor.getIsReadonly(),
+        isBoxState: editor.isInAny(
+          "select.idle",
+          "select.brushing",
+          "select.scribble_brushing",
+          "select.pointing_canvas",
+          "select.pointing_selection",
+          "select.pointing_shape",
+          "select.pointing_resize_handle"
+        ),
+        isControlsState: editor.isInAny("select.idle", "select.pointing_selection", "select.pointing_shape"),
+        handleSides: only && only.type === "mindmap-node"
+          ? resolveForkHandleSides(editor, only.id)
+          : { left: true, right: true }
+      };
+    },
+    [editor]
+  );
+
+  const width = bounds.width;
+  const height = bounds.height;
+  const size = 8 / view.zoom;
+  const isTinyX = width < size * 2;
+  const isTinyY = height < size * 2;
+  const isSmallX = width < size * 4;
+  const mobileHandleMultiplier = view.isCoarsePointer ? 1.75 : 1;
+  const targetSize = (6 / view.zoom) * mobileHandleMultiplier;
+  const targetSizeX = (isSmallX ? targetSize / 2 : targetSize) * (mobileHandleMultiplier * 0.75);
+
+  // 与 TldrawSelectionForeground 相同的容器变换（fork 节点描边不外扩）
+  useTransform(rSvg as unknown as Parameters<typeof useTransform>[0], bounds.x, bounds.y, 1, view.rotation, {
+    x: 0,
+    y: 0
+  });
+
+  const showOutline = !view.isChangingStyle && view.isBoxState;
+  // 触屏也保留左右热区：fork 节点没有四角手柄，粗指针下靠 mobileHandleMultiplier 放大命中宽度
+  const showEdgeHandles =
+    !view.isChangingStyle && !view.isReadonly && view.isControlsState && !isTinyX && !isTinyY;
+  // 左右热区上下各让出四角一段距离，角落不再出现 <--> 光标，也不会触发缩放
+  const edgeMinHeight = FORK_EDGE_MIN_SCREEN_HEIGHT / view.zoom;
+  const cornerClearance = targetSize * FORK_EDGE_CLEARANCE_RATIO;
+  const edgeInset = Math.max(0, Math.min(cornerClearance, (height - edgeMinHeight) / 2));
+  const edgeHeight = Math.max(0, height - edgeInset * 2);
+  const edgeWidth = Math.max(1, targetSizeX * 2);
+  const handleClass = (visible: boolean) =>
+    visible ? "tl-resize-handle tl-transparent" : "tl-resize-handle tl-transparent tl-hidden";
+  const handleCursor = view.isDefaultCursor ? getCursor("ew-resize", view.rotation) : undefined;
+  // 内联样式优先于全局缩放光标规则，保留随旋转方向变化的缩放光标
+  const handleCursorStyle = handleCursor ? { cursor: handleCursor } : undefined;
+
+  return (
+    <svg className="tl-overlays__item tl-selection__fg" data-testid="selection-foreground" aria-hidden="true">
+      <g ref={rSvg}>
+        {showOutline ? (
+          <rect
+            className="tl-selection__fg__outline"
+            width={toDomPrecision(width)}
+            height={toDomPrecision(height)}
+          />
+        ) : null}
+        <rect
+          {...leftEvents}
+          className={handleClass(showEdgeHandles && view.handleSides.left)}
+          data-testid="selection.resize.left"
+          role="button"
+          aria-label="调整宽度（左侧）"
+          pointerEvents="all"
+          x={toDomPrecision(0 - (isSmallX ? targetSizeX * 2 : targetSizeX))}
+          y={toDomPrecision(edgeInset)}
+          width={toDomPrecision(edgeWidth)}
+          height={toDomPrecision(edgeHeight)}
+          cursor={handleCursor}
+          style={handleCursorStyle}
+        />
+        <rect
+          {...rightEvents}
+          className={handleClass(showEdgeHandles && view.handleSides.right)}
+          data-testid="selection.resize.right"
+          role="button"
+          aria-label="调整宽度（右侧）"
+          pointerEvents="all"
+          x={toDomPrecision(width - (isSmallX ? 0 : targetSizeX))}
+          y={toDomPrecision(edgeInset)}
+          width={toDomPrecision(edgeWidth)}
+          height={toDomPrecision(edgeHeight)}
+          cursor={handleCursor}
+          style={handleCursorStyle}
+        />
+      </g>
+    </svg>
+  );
+}
+
+export function LogicSelectionForeground(props: TLSelectionForegroundProps) {
+  const editor = useEditor();
+  const isOnlyFork = useValue(
+    "only-selected-mindmap-node",
+    () => editor.getOnlySelectedShape()?.type === "mindmap-node",
+    [editor]
+  );
+  return isOnlyFork ? <LogicForkSelectionForeground {...props} /> : <TldrawSelectionForeground {...props} />;
 }
 
 /** 拖拽中的子树：记录后代节点在拖拽开始时的位置，以及实时计算的排序结果 */
@@ -145,11 +317,52 @@ function finishSubtreeDrag(editor: TldrawEditor): void {
   subtreeDragEnds.get(editor)?.();
 }
 
-/**
- * 收集节点在逻辑图里的所有后代：沿着 mindmap-edge 的 start（父）→ end（子）向下遍历。
- * 只走连线关系，不依赖 level，用户手动新建的节点同样适用。
- */
-function collectDescendantIds(editor: TldrawEditor, rootId: TLShapeId): TLShapeId[] {
+/** 拖拽改宽时的子树预览：记录后代起始位置，按宽度变化实时平移，避免节点压住后代导致连线收起 */
+type ResizePreview = {
+  shapeId: TLShapeId;
+  handle: "left" | "right";
+  /** 受影响后代在拖拽开始时的位置 */
+  descendants: Map<TLShapeId, { x: number; y: number }>;
+  /** 当前已应用的水平位移，用于计算每帧增量 */
+  appliedDx: number;
+};
+const resizePreviews = new WeakMap<TldrawEditor, ResizePreview>();
+const resizePreviewEnds = new WeakMap<TldrawEditor, () => void>();
+
+/** 当前是否有改宽子树预览：预览期间后代位置变化不应落库 */
+export function isResizePreviewActive(editor: TldrawEditor): boolean {
+  return resizePreviews.has(editor);
+}
+
+/** 预览期间只允许被拖拽节点自身进入待保存队列，避免把预览位移当成后代编辑 */
+export function getResizePreviewShapeId(editor: TldrawEditor): string | null {
+  const preview = resizePreviews.get(editor);
+  return preview ? String(preview.shapeId).replace(/^shape:/, "") : null;
+}
+
+/** 注册改宽预览结束回调：结束后重建回写基线，避免预览坐标被当成用户编辑 */
+export function setResizePreviewEnd(editor: TldrawEditor, callback: () => void): void {
+  resizePreviewEnds.set(editor, callback);
+}
+
+export function clearResizePreviewEnd(editor: TldrawEditor): void {
+  resizePreviewEnds.delete(editor);
+}
+
+function finishResizePreview(editor: TldrawEditor): void {
+  const preview = resizePreviews.get(editor);
+  if (!preview) {
+    return;
+  }
+  resizePreviews.delete(editor);
+  // 没有实际移动任何后代时不需要重建回写基线
+  if (preview.descendants.size > 0) {
+    resizePreviewEnds.get(editor)?.();
+  }
+}
+
+/** 逻辑图父子关系表：父节点 id -> 子节点 id 列表（由连线 start/end 绑定得出） */
+function mindmapChildrenMap(editor: TldrawEditor): Map<string, string[]> {
   const childrenOf = new Map<string, string[]>();
   for (const shape of editor.getCurrentPageShapes()) {
     if (shape.type !== "mindmap-edge") {
@@ -166,6 +379,15 @@ function collectDescendantIds(editor: TldrawEditor, rootId: TLShapeId): TLShapeI
     children.push(String(end.toId));
     childrenOf.set(key, children);
   }
+  return childrenOf;
+}
+
+/**
+ * 收集节点在逻辑图里的所有后代：沿着 mindmap-edge 的 start（父）→ end（子）向下遍历。
+ * 只走连线关系，不依赖 level，用户手动新建的节点同样适用。
+ */
+function collectDescendantIds(editor: TldrawEditor, rootId: TLShapeId): TLShapeId[] {
+  const childrenOf = mindmapChildrenMap(editor);
   const result: TLShapeId[] = [];
   const visited = new Set<string>([String(rootId)]);
   const queue = [String(rootId)];
@@ -180,6 +402,81 @@ function collectDescendantIds(editor: TldrawEditor, rootId: TLShapeId): TLShapeI
     }
   }
   return result;
+}
+
+/**
+ * 收集拖拽侧的后代子树：
+ * 逻辑图左右展开，向右拉宽只需推动右侧子树，向左拉宽推动左侧子树；
+ * 根节点两侧都有子树，非根节点只有远离父节点的一侧有子树。
+ */
+function collectDirectionalDescendantPositions(
+  editor: TldrawEditor,
+  rootId: TLShapeId,
+  dir: 1 | -1
+): Map<TLShapeId, { x: number; y: number }> {
+  const positions = new Map<TLShapeId, { x: number; y: number }>();
+  const rootBounds = editor.getShapePageBounds(rootId);
+  if (!rootBounds) {
+    return positions;
+  }
+  const childrenOf = mindmapChildrenMap(editor);
+  const visited = new Set<string>([String(rootId)]);
+  const stack: string[] = [];
+  for (const child of childrenOf.get(String(rootId)) ?? []) {
+    const childBounds = editor.getShapePageBounds(child as TLShapeId);
+    if (!childBounds) {
+      continue;
+    }
+    const onSide = dir > 0 ? childBounds.center.x >= rootBounds.center.x : childBounds.center.x <= rootBounds.center.x;
+    if (onSide && !visited.has(child)) {
+      visited.add(child);
+      stack.push(child);
+    }
+  }
+  while (stack.length > 0) {
+    const id = stack.pop() as string;
+    const shape = editor.getShape(id as TLShapeId);
+    if (shape && shape.type === "mindmap-node") {
+      positions.set(shape.id, { x: shape.x, y: shape.y });
+    }
+    for (const child of childrenOf.get(id) ?? []) {
+      if (!visited.has(child)) {
+        visited.add(child);
+        stack.push(child);
+      }
+    }
+  }
+  return positions;
+}
+
+/** 只收集拖拽方向上的直接子节点位置，用于超大树拖动时降低预览成本 */
+function collectDirectionalChildPositions(
+  editor: TldrawEditor,
+  rootId: TLShapeId,
+  dir: 1 | -1
+): Map<TLShapeId, { x: number; y: number }> {
+  const positions = new Map<TLShapeId, { x: number; y: number }>();
+  const rootBounds = editor.getShapePageBounds(rootId);
+  if (!rootBounds) {
+    return positions;
+  }
+  const childrenOf = mindmapChildrenMap(editor);
+  for (const child of childrenOf.get(String(rootId)) ?? []) {
+    const childId = child as TLShapeId;
+    const childBounds = editor.getShapePageBounds(childId);
+    if (!childBounds) {
+      continue;
+    }
+    const onSide = dir > 0 ? childBounds.center.x >= rootBounds.center.x : childBounds.center.x <= rootBounds.center.x;
+    if (!onSide) {
+      continue;
+    }
+    const shape = editor.getShape(childId);
+    if (shape && shape.type === "mindmap-node") {
+      positions.set(shape.id, { x: shape.x, y: shape.y });
+    }
+  }
+  return positions;
 }
 
 /**
@@ -260,12 +557,16 @@ function measureForkText(
   });
 }
 
-/** 以文字完整显示为最小尺寸、最大内边距 16px/边计算合法宽高 */
+/**
+ * 计算合法宽高：
+ * - 宽度下限固定为 FORK_MIN_WIDTH，用户拖窄后文字按新宽度自动折行；
+ * - 宽度上限为单行文字宽 + 每边 16px 留白（不设固定 360 上限，文字越长上限越大），拖宽也贴近文字；
+ * - 高度按当前宽度下的折行高度夹紧，行数变多自动变高，行数变少自动收回。
+ */
 function forkNodeConstraints(editor: TldrawEditor, shape: MindmapNodeShape, width: number) {
   const unwrapped = measureForkText(editor, shape, width, 100_000);
-  const contentWidth = Math.min(unwrapped.w, FORK_MAX_WIDTH - FORK_PADDING * 2);
-  const minWidth = Math.max(FORK_MIN_WIDTH, Math.min(FORK_MAX_WIDTH, contentWidth + FORK_PADDING * 2));
-  const maxWidth = Math.max(minWidth, Math.min(FORK_MAX_WIDTH, contentWidth + FORK_MAX_PADDING * 2));
+  const minWidth = FORK_MIN_WIDTH;
+  const maxWidth = Math.max(minWidth, unwrapped.w + FORK_MAX_PADDING * 2);
   const targetWidth = Math.min(maxWidth, Math.max(minWidth, width));
   const measured = measureForkText(editor, shape, targetWidth);
   const minHeight = Math.max(FORK_MIN_HEIGHT, Math.ceil(measured.h) + FORK_PADDING * 2);
@@ -301,17 +602,129 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
     return true;
   }
 
+  /**
+   * 左右改宽时同步平移后代子树，让父子间距在拖动过程中保持稳定：
+   * 宽度的变化量就是后代的水平位移量，松手后后端重排结果与预览基本一致。
+   * 后代规模超过阈值时退化为只移动直接子节点，避免大树逐帧更新整棵子树。
+   */
+  private syncResizePreview(shape: MindmapNodeShape, info: TLResizeInfo<MindmapNodeShape>, width: number): void {
+    if (info.handle !== "left" && info.handle !== "right") {
+      return;
+    }
+    if (this.editor.getSelectedShapeIds().length !== 1) {
+      return;
+    }
+    let preview = resizePreviews.get(this.editor);
+    if (preview && preview.shapeId !== shape.id) {
+      finishResizePreview(this.editor);
+      preview = undefined;
+    }
+    if (!preview) {
+      const handle = info.handle;
+      const dir = handle === "right" ? 1 : -1;
+      let descendants = collectDirectionalDescendantPositions(this.editor, shape.id, dir);
+      if (descendants.size > RESIZE_PREVIEW_MAX_NODES) {
+        // 后代规模过大时不再逐帧移动整棵子树，只跟随直接子节点，松手后由后端重排收敛
+        descendants = collectDirectionalChildPositions(this.editor, shape.id, dir);
+      }
+      if (descendants.size > RESIZE_PREVIEW_MAX_NODES) {
+        // 直接子节点也过多时放弃子树预览，仅缩放当前节点边框
+        descendants = new Map();
+      }
+      // 即使没有可预览的后代也要记录状态，避免后续每帧重复遍历查找子树
+      preview = { shapeId: shape.id, handle, descendants, appliedDx: 0 };
+      resizePreviews.set(this.editor, preview);
+    }
+    if (preview.descendants.size === 0) {
+      return;
+    }
+    const targetDx = (width - shape.props.w) * (preview.handle === "right" ? 1 : -1);
+    if (Math.abs(targetDx - preview.appliedDx) < 0.01) {
+      return;
+    }
+    preview.appliedDx = targetDx;
+    // 预览位置不进历史栈，松手后由 onResizeEnd 重建回写基线
+    this.editor.run(() => {
+      this.editor.updateShapes(
+        [...preview.descendants].map(([id, position]) => ({
+          id,
+          type: "mindmap-node" as const,
+          x: position.x + targetDx,
+          y: position.y
+        }))
+      );
+    }, { history: "ignore" });
+  }
+
+  onResizeStart(): void {
+    // 正常流程不会有残留预览；若有说明上一次拖拽被异常打断，直接清理
+    if (isResizePreviewActive(this.editor)) {
+      finishResizePreview(this.editor);
+    }
+  }
+
   onResize(shape: MindmapNodeShape, info: TLResizeInfo<MindmapNodeShape>): TLShapePartial<MindmapNodeShape> {
-    const constraints = forkNodeConstraints(this.editor, shape, shape.props.w);
+    const desiredW = shape.props.w * info.scaleX;
+    const desiredH = shape.props.h * info.scaleY;
+    const baseConstraints = forkNodeConstraints(this.editor, shape, shape.props.w);
+    const targetWidth = Math.min(baseConstraints.maxWidth, Math.max(baseConstraints.minWidth, desiredW));
+    // 约束按目标宽度计算：拉宽到单行时高度上限立刻按单行高度生效
+    const constraints = forkNodeConstraints(this.editor, shape, targetWidth);
     const resized = resizeBox(shape, info, constraints);
+    // resizeBox 只在小于最小尺寸时回推起点，超过最大尺寸时只截断宽高：
+    // 从左边/上边继续拖过上限，节点会跟着指针平移、另一侧边框被拖走，连线被拉长。
+    // 这里按被拖的边把对侧边框锚回原位，偏移方向与 resizeBox 一致按节点旋转换算。
+    const draggingLeft = info.handle === "left" || info.handle === "top_left" || info.handle === "bottom_left";
+    const draggingTop = info.handle === "top" || info.handle === "top_left" || info.handle === "top_right";
+    const draggingSide = info.handle === "left" || info.handle === "right";
+    const overflowX = draggingLeft && desiredW > constraints.maxWidth ? desiredW - constraints.maxWidth : 0;
+    const overflowY = draggingTop && desiredH > constraints.maxHeight ? desiredH - constraints.maxHeight : 0;
+    // 拉宽后文字回到单行、高度从多行高度截断到单行上限时，resizeBox 不会回推 y；
+    // 左右缩放保持垂直中心，否则节点中心上移会让父子连线变斜、长度跟着乱变
+    const heightClampAdjust = draggingSide && desiredH > resized.props.h
+      ? (desiredH - resized.props.h) / 2
+      : 0;
+    const props = { ...shape.props, w: resized.props.w, h: resized.props.h };
+    // 先同步子树预览：拖宽/拖窄时后代跟着移动，父子间距始终为固定值，连线不会被压成零长度
+    this.syncResizePreview(shape, info, props.w);
+    if (overflowX === 0 && overflowY === 0 && heightClampAdjust === 0) {
+      return { ...resized, props };
+    }
+    const offset = new Vec(overflowX, overflowY + heightClampAdjust).rot(shape.rotation);
     return {
       ...resized,
-      props: {
-        ...shape.props,
-        w: resized.props.w,
-        h: resized.props.h
-      }
+      x: resized.x + offset.x,
+      y: resized.y + offset.y,
+      props
     };
+  }
+
+  onResizeEnd(initial: MindmapNodeShape): void {
+    const preview = resizePreviews.get(this.editor);
+    if (preview && preview.shapeId === initial.id) {
+      // 预览位移不落库：清理预览并通知编辑器把当前位置写回基线
+      finishResizePreview(this.editor);
+    }
+  }
+
+  onResizeCancel(initial: MindmapNodeShape): void {
+    const preview = resizePreviews.get(this.editor);
+    if (!preview || preview.shapeId !== initial.id) {
+      return;
+    }
+    if (Math.abs(preview.appliedDx) > 0.01) {
+      this.editor.run(() => {
+        this.editor.updateShapes(
+          [...preview.descendants].map(([id, position]) => ({
+            id,
+            type: "mindmap-node" as const,
+            x: position.x,
+            y: position.y
+          }))
+        );
+      }, { history: "ignore" });
+    }
+    finishResizePreview(this.editor);
   }
 
   /**
@@ -368,10 +781,14 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
   }
 
   /**
-   * 文本或尺寸变化时，把节点宽高夹紧在文字贴合到最大留白之间。
+   * 文本或尺寸变化时，把节点宽高夹紧在合法范围内。
    * 前端先做即时约束，后端 updateFields 仍会最终校验。
    */
   onBeforeUpdate(prev: MindmapNodeShape, next: MindmapNodeShape): MindmapNodeShape | void {
+    // 逻辑图只支持水平左右展开，节点旋转后连线端点与布局都会失配，且 rotation 不落库
+    if (next.rotation !== 0) {
+      return { ...next, rotation: 0 };
+    }
     if (prev.props.richText === next.props.richText
       && prev.props.w === next.props.w
       && prev.props.h === next.props.h) {
@@ -381,7 +798,14 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
     const width = Math.min(constraints.maxWidth, Math.max(constraints.minWidth, next.props.w));
     const height = Math.min(constraints.maxHeight, Math.max(constraints.minHeight, next.props.h));
     if (Math.abs(width - next.props.w) > 0.01 || Math.abs(height - next.props.h) > 0.01) {
-      return { ...next, props: { ...next.props, w: width, h: height } };
+      // 高度被夹紧时保持垂直中心：否则顶部固定、中心上移，父子连线会变斜、长度跟着变化
+      const centerAdjust = new Vec(0, (next.props.h - height) / 2).rot(next.rotation);
+      return {
+        ...next,
+        x: next.x + centerAdjust.x,
+        y: next.y + centerAdjust.y,
+        props: { ...next.props, w: width, h: height }
+      };
     }
   }
 
@@ -406,7 +830,7 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
         richText={shape.props.richText}
         fontSize={FORK_FONT_SIZE}
         font="draw"
-        align="middle"
+        align="start"
         verticalAlign="middle"
         wrap
         labelColor="#000000"
@@ -465,22 +889,30 @@ export class MindmapEdgeShapeUtil extends ShapeUtil<MindmapEdgeShape> {
   component(shape: MindmapEdgeShape) {
     return (
       <SVGContainer style={{ minWidth: 50, minHeight: 50 }}>
-        <path
-          d={edgePathData(shape.props)}
-          fill="none"
-          stroke={EDGE_COLOR}
-          strokeWidth={1}
-          strokeLinecap="round"
-        />
+        {isCollapsedLogicEdge(shape.props) ? null : (
+          <path
+            d={edgePathData(shape.props)}
+            fill="none"
+            stroke={EDGE_COLOR}
+            strokeWidth={1}
+            strokeLinecap="round"
+          />
+        )}
       </SVGContainer>
     );
   }
 
   indicator(shape: MindmapEdgeShape) {
+    if (isCollapsedLogicEdge(shape.props)) {
+      return <g />;
+    }
     return <path d={edgePathData(shape.props)} />;
   }
 
   toSvg(shape: MindmapEdgeShape) {
+    if (isCollapsedLogicEdge(shape.props)) {
+      return <g />;
+    }
     return (
       <path
         d={edgePathData(shape.props)}
@@ -540,31 +972,7 @@ export function updateMindmapEdgeGeometry(editor: TldrawEditor, edgeShapeId: TLS
   if (!parentBounds || !childBounds) {
     return false;
   }
-  // 逻辑图始终左右展开：子节点在右侧就用父右中点连子左中点，否则镜像
-  const dir = childBounds.center.x >= parentBounds.center.x ? 1 : -1;
-  const start = {
-    x: dir > 0 ? parentBounds.maxX : parentBounds.minX,
-    y: parentBounds.center.y
-  };
-  const end = {
-    x: dir > 0 ? childBounds.minX : childBounds.maxX,
-    y: childBounds.center.y
-  };
-  const cp1 = { x: start.x + dir * PARENT_CTRL, y: start.y };
-  const cp2 = { x: end.x - dir * CHILD_CTRL, y: end.y };
-
-  const minX = Math.min(start.x, end.x, cp1.x, cp2.x);
-  const minY = Math.min(start.y, end.y, cp1.y, cp2.y);
-  const props = {
-    startX: start.x - minX,
-    startY: start.y - minY,
-    cp1X: cp1.x - minX,
-    cp1Y: cp1.y - minY,
-    cp2X: cp2.x - minX,
-    cp2Y: cp2.y - minY,
-    endX: end.x - minX,
-    endY: end.y - minY
-  };
+  const { x: minX, y: minY, props } = computeLogicEdgeGeometry(parentBounds, childBounds);
   const current = edgeShape.props;
   const sameProps = (Object.keys(props) as (keyof typeof props)[]).every(
     (key) => Math.abs(current[key] - props[key]) < 0.01

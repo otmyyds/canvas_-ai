@@ -211,7 +211,7 @@ class ApiEnvelopeTest {
         given(shapeEditService.createNode(any(), any(), any(), any(), any()))
                 .willReturn(new BoardActionApplier.CreateNodeResult(shape, List.of(shape), List.of(), 1L, List.of(), List.of()));
         given(shapeEditService.updateFields(any(), any(), any(), any(), any(), anyDouble(), anyDouble(), anyDouble(),
-                anyDouble(), any())).willReturn(new FieldUpdateResult(shape, 2L));
+                anyDouble(), any())).willReturn(new FieldUpdateResult(shape, List.of(shape), 2L));
         given(shapeEditService.delete(any(), any(), any(), any())).willReturn(
                 new DeleteResult(List.of(shapeId), List.of(edgeId), List.of(shape), 3L));
         given(shapeRepository.findByBoardIdOrderByCreatedAtAsc(any())).willReturn(List.of(shape));

@@ -29,11 +29,13 @@ public final class NodeSizeEstimator {
     /** 逻辑图 fork 节点：无边框，四周各 8px 内边距，尺寸随标题收缩 */
     private static final double FORK_H_PADDING = 16;
     private static final double FORK_V_PADDING = 16;
-    /** 手动调整时允许的最大内边距：每边 16px（总内边距 32px），避免无限留白 */
+    /** 手动调整时允许的最大内边距：每边 16px（总内边距 32px），边框贴近文字 */
     private static final double FORK_MAX_H_PADDING = 32;
+    /** 手动调整高度时允许的最大内边距：上下各 16px（总内边距 32px），避免无限留白 */
     private static final double FORK_MAX_V_PADDING = 32;
     private static final double FORK_MIN_W = 40;
     private static final double FORK_MIN_H = 30;
+    /** 自动估算 fork 节点时的宽度上限（仅用于新建/改标题的自动尺寸，手动拉宽上限随文字增长） */
     private static final double FORK_MAX_W = 360;
     /** 浏览器排版会把字形宽度取整到亚像素，估算留 0.5px 余量，保证不小于实际渲染宽度 */
     private static final double WIDTH_TOLERANCE = 0.5;
@@ -68,8 +70,9 @@ public final class NodeSizeEstimator {
     }
 
     /**
-     * 手动调整逻辑图 fork 节点尺寸时的约束：
-     * 宽度/高度不能小于文字贴合尺寸，最大内边距为每边 16px。
+     * 逻辑图 fork 节点按后端估算贴合文字的尺寸约束（自动尺寸节点、AI 改标题时使用）：
+     * 宽度可缩到 FORK_MIN_W（文字按新宽度折行），最大为单行文字宽 + 每边 16px 留白（不设固定 360 上限，文字越长上限越大）；
+     * 高度按当前宽度折行后的高度夹紧。
      */
     public static NodeSize clampFork(String title, double requestedWidth, double requestedHeight) {
         String text = title == null ? "" : title;
@@ -78,13 +81,52 @@ public final class NodeSizeEstimator {
         for (String line : lines) {
             maxLineWidth = Math.max(maxLineWidth, lineWidth(line));
         }
-        double minWidth = clamp(maxLineWidth + WIDTH_TOLERANCE + FORK_H_PADDING, FORK_MIN_W, FORK_MAX_W);
-        double maxWidth = clamp(maxLineWidth + WIDTH_TOLERANCE + FORK_MAX_H_PADDING, minWidth, FORK_MAX_W);
+        double minWidth = FORK_MIN_W;
+        double maxWidth = Math.max(minWidth, maxLineWidth + WIDTH_TOLERANCE + FORK_MAX_H_PADDING);
         double width = clamp(requestedWidth, minWidth, maxWidth);
         double minHeight = forkHeight(lines, width, FORK_V_PADDING);
         double maxHeight = forkHeight(lines, width, FORK_MAX_V_PADDING);
         double height = clamp(requestedHeight, minHeight, maxHeight);
         return new NodeSize(width, height);
+    }
+
+    /**
+     * 用户手动拖拽调整尺寸时的兜底：
+     * 前端已按浏览器真实字体测量并夹紧宽高，这里不再按后端字符表估算的最低高度把高度撑高
+     * （后端按字符宽度求和未计字距，可能比浏览器宽几个百分点，贴边宽度下会误判多一行）。
+     * 仍保留宽度范围与高度上下界，防止非法请求或非逻辑图模式遗留的高度直接入库撑坏布局。
+     */
+    public static NodeSize clampManualFork(String title, double requestedWidth, double requestedHeight) {
+        if (!Double.isFinite(requestedWidth) || !Double.isFinite(requestedHeight)) {
+            return new NodeSize(FORK_MIN_W, FORK_MIN_H);
+        }
+        String text = title == null ? "" : title;
+        String[] lines = text.isEmpty() ? new String[] { "" } : text.split("\\r?\\n", -1);
+        double maxLineWidth = 0;
+        for (String line : lines) {
+            maxLineWidth = Math.max(maxLineWidth, lineWidth(line));
+        }
+        double maxWidth = Math.max(FORK_MIN_W, maxLineWidth + WIDTH_TOLERANCE + FORK_MAX_H_PADDING);
+        double width = clamp(requestedWidth, FORK_MIN_W, maxWidth);
+        // 后端估算行数可能比浏览器多一行：上界多留一行余量，避免把浏览器合法的折行高度误收回
+        double maxHeight = Math.max(FORK_MIN_H,
+                (wrapRowsAll(lines, width) + 1) * LINE_HEIGHT + FORK_MAX_V_PADDING);
+        double height = clamp(requestedHeight, FORK_MIN_H, maxHeight);
+        // 宽度被后端兜底夹紧时，按最终宽度补足最低高度，避免文字折行后被裁剪
+        if (Math.abs(width - requestedWidth) > 0.01) {
+            height = Math.max(height, forkHeight(lines, width, FORK_V_PADDING));
+        }
+        return new NodeSize(width, height);
+    }
+
+    /** 所有硬换行段落折行后的总行数 */
+    private static int wrapRowsAll(String[] lines, double width) {
+        double usableWidth = Math.max(1, width - FORK_H_PADDING);
+        int rows = 0;
+        for (String line : lines) {
+            rows += wrapRows(line, usableWidth);
+        }
+        return rows;
     }
 
     private static double forkHeight(String[] lines, double width, double vPadding) {

@@ -69,6 +69,8 @@ function BoardEditor({ boardId }: { boardId: string }) {
     setShapes, setCanvasElements, setCanvasBindings, setTasks, setFiles, setAssets, upsertTask, applyBoardMutation } = useBoardStore();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
+  // 加载失败后的重试计数：递增触发重新拉取画布
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [features, setFeatures] = useState<MetaFeatures>(DEFAULT_FEATURES);
   const [leaving, setLeaving] = useState(false);
   const flushBeforeLeaveRef = useRef<(() => Promise<boolean>) | null>(null);
@@ -86,6 +88,17 @@ function BoardEditor({ boardId }: { boardId: string }) {
   const [coverSignal, setCoverSignal] = useState(0);
   // 全量刷新请求序号：旧响应晚到时直接丢弃，避免覆盖新画布状态
   const loadSeqRef = useRef(0);
+  // 当前组件实例是否仍挂载、仍展示这个画布：卸载或切换画布后，在途请求和任务事件都不能再写全局 store
+  const aliveRef = useRef(true);
+  const activeBoardIdRef = useRef(boardId);
+  activeBoardIdRef.current = boardId;
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   // 当前选中的图形节点真实 id（用于「编辑选中元素」任务）
@@ -152,11 +165,16 @@ function BoardEditor({ boardId }: { boardId: string }) {
   }
 
   const loadAll = useCallback(async () => {
+    // 已卸载或已切到别的画布：旧闭包不能再发起加载，否则会递增共享序号并把旧画布数据写回全局 store
+    if (!aliveRef.current || activeBoardIdRef.current !== boardId) {
+      return false;
+    }
     const seq = ++loadSeqRef.current;
+    const isStale = () => seq !== loadSeqRef.current || !aliveRef.current || activeBoardIdRef.current !== boardId;
     setError(undefined);
     // 先拿运行时能力：lite 下不请求已关闭的任务/资料接口
     const meta = await api.getMeta().catch(() => DEFAULT_FEATURES);
-    if (seq !== loadSeqRef.current) {
+    if (isStale()) {
       return false;
     }
     setFeatures(meta);
@@ -168,7 +186,7 @@ function BoardEditor({ boardId }: { boardId: string }) {
       meta.imageUploadEnabled ? api.listAssets(boardId) : Promise.resolve([])
     ]);
     // 晚到的旧响应不能覆盖新状态，否则会把刚创建的节点当成残留清理掉
-    if (seq !== loadSeqRef.current) {
+    if (isStale()) {
       return false;
     }
     setBoard({ ...boardResult, revision: canvasResult.revision });
@@ -201,8 +219,10 @@ function BoardEditor({ boardId }: { boardId: string }) {
       });
     return () => {
       active = false;
+      // 让被取代的旧 loadAll 在后续 await 后也能立即失效
+      loadSeqRef.current += 1;
     };
-  }, [loadAll]);
+  }, [loadAll, loadAttempt]);
 
   /**
    * 手动刷新：重新拉取后端数据后递增 canvasRevision。
@@ -217,10 +237,14 @@ function BoardEditor({ boardId }: { boardId: string }) {
 
   const onTaskEvent = useCallback(
     async (event: TaskEvent) => {
-      if (event.boardId !== boardId) {
+      const isActiveBoard = () => aliveRef.current && activeBoardIdRef.current === boardId;
+      if (event.boardId !== boardId || !isActiveBoard()) {
         return;
       }
       const taskResult = await api.listTasks(boardId);
+      if (!isActiveBoard()) {
+        return;
+      }
       setTasks(taskResult);
       // 拉取规范化画布和资产的最新数据，供步骤完成/任务收尾时同步到白板
       const refreshCanvas = async () => {
@@ -228,6 +252,9 @@ function BoardEditor({ boardId }: { boardId: string }) {
           api.getBoardCanvas(boardId),
           api.listAssets(boardId)
         ]);
+        if (!isActiveBoard()) {
+          return null;
+        }
         setEdges(canvasResult.edges);
         setShapes(canvasResult.shapes);
         setCanvasElements(canvasResult.elements);
@@ -241,6 +268,9 @@ function BoardEditor({ boardId }: { boardId: string }) {
         // 每一步结束时立即刷新画布，让用户看到该步的真实效果
         if (event.status === "DONE" || event.status === "FAILED") {
           const canvasResult = await refreshCanvas();
+          if (!canvasResult) {
+            return;
+          }
           setCanvasRevision((value) => value + 1);
           if (event.status === "DONE" && event.stepType === "CLEAR_CANVAS") {
             // 前端回查：只有任务列表确实存在已完成的 CLEAR_CANVAS 步骤，且服务端画布已为空时才清空本地
@@ -258,7 +288,10 @@ function BoardEditor({ boardId }: { boardId: string }) {
         return;
       }
       if (event.type === "task.actions" || event.type === "task.done") {
-        await refreshCanvas();
+        const canvasResult = await refreshCanvas();
+        if (!canvasResult) {
+          return;
+        }
         setCanvasRevision((value) => value + 1);
         if (event.type === "task.done") {
           setCoverSignal((value) => value + 1);
@@ -267,7 +300,10 @@ function BoardEditor({ boardId }: { boardId: string }) {
       }
       if (event.type === "task.failed" || event.type === "task.aborted") {
         // 失败/中断时后端已回退到计划开始前（并递增 revision），拉取恢复后的数据并强制白板重载
-        await refreshCanvas();
+        const canvasResult = await refreshCanvas();
+        if (!canvasResult) {
+          return;
+        }
         setReloadKind("rollback");
         setCanvasReload((value) => value + 1);
         setCoverSignal((value) => value + 1);
@@ -305,16 +341,25 @@ function BoardEditor({ boardId }: { boardId: string }) {
 
   const handleProjectImported = useCallback(async () => {
     await loadAll();
+    if (!aliveRef.current || activeBoardIdRef.current !== boardId) {
+      return;
+    }
     // 无论这次拉取是否被更新的请求取代，都强制编辑器重载以退出导入锁定状态
     setCanvasReload((value) => value + 1);
-  }, [loadAll]);
+  }, [boardId, loadAll]);
 
   /** 409 冲突：重新拉取服务端最新数据并让编辑器以“冲突模式”重载（不再回写本地旧状态） */
   const handleConflictReload = useCallback(async () => {
+    if (!aliveRef.current || activeBoardIdRef.current !== boardId) {
+      return;
+    }
     setReloadKind("conflict");
-    await loadAll();
+    const applied = await loadAll();
+    if (!applied || !aliveRef.current || activeBoardIdRef.current !== boardId) {
+      return;
+    }
     setCanvasReload((value) => value + 1);
-  }, [loadAll]);
+  }, [boardId, loadAll]);
 
   async function abortTask(taskId: string) {
     await api.abortTask(taskId);
@@ -401,10 +446,25 @@ function BoardEditor({ boardId }: { boardId: string }) {
       ) : null}
 
       {loading || board?.id !== boardId ? (
-        <div className="flex flex-1 items-center justify-center text-sm text-ink/55">
-          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-          正在加载工作区
-        </div>
+        board?.id !== boardId && !loading && error ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-ink/55">
+            <span>画布加载失败</span>
+            <GhostButton
+              onClick={() => {
+                setError(undefined);
+                setLoading(true);
+                setLoadAttempt((value) => value + 1);
+              }}
+            >
+              重试
+            </GhostButton>
+          </div>
+        ) : (
+          <div className="flex flex-1 items-center justify-center text-sm text-ink/55">
+            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            正在加载工作区
+          </div>
+        )
       ) : (
         <WhiteboardEditor
           // 每个画布一个独立编辑器实例：切画布时彻底重置 revision、水合标记等内部 ref

@@ -30,7 +30,8 @@ import {
   Square,
   Text,
   Trash2,
-  Upload
+  Upload,
+  X
 } from "lucide-react";
 import type {
   AiTask,
@@ -49,7 +50,7 @@ import type {
   SourceFile
 } from "@/lib/types";
 import { api, isApiConflict } from "@/lib/api";
-import { GhostButton, ToolButton } from "@/components/ui";
+import { GhostButton, IconButton, ToolButton } from "@/components/ui";
 import { SourcePanel } from "@/components/board/source-panel";
 import { TaskPanel } from "@/components/board/task-panel";
 import { ExportDialog, type ExportFormat, type ExportScope } from "@/components/board/export-dialog";
@@ -67,8 +68,12 @@ import {
   type GraphViewport
 } from "@/lib/whiteboard/shape-render";
 import {
+  LogicSelectionForeground,
+  clearResizePreviewEnd,
   clearSubtreeDragEnd,
+  getResizePreviewShapeId,
   isSubtreeDragActive,
+  setResizePreviewEnd,
   setSubtreeDragEnd,
   whiteboardBindingUtils,
   whiteboardShapeUtils
@@ -111,6 +116,17 @@ function CanvasOnlyContextMenu() {
 
 /** 活跃任务状态：计划执行期间暂停快照保存，避免中间状态落库 */
 const ACTIVE_TASK_STATUSES = new Set(["CREATED", "QUEUED", "RUNNING", "ABORTING"]);
+
+/** 状态提示条展开状态持久化 key：用户隐藏后刷新页面仍然保持隐藏（与 AI 助手面板一致） */
+const STATUS_OPEN_KEY = "dc_status_open";
+
+function loadStatusOpen(): boolean {
+  try {
+    return window.localStorage.getItem(STATUS_OPEN_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 /** 相机停止变化后补载视口的防抖时间 */
 const VIEWPORT_SYNC_DELAY_MS = 120;
 
@@ -296,8 +312,6 @@ export function WhiteboardEditor({
   const saveTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(false);
   const hydratedBoardRef = useRef<string | null>(null);
-  // 新建节点的增量已经手动同步，跳过一次由 shapes/edges 变化触发的全量对账 effect
-  const skipNextAutoSyncRef = useRef(false);
   // 用户连续点击新建时串行发请求，避免多个刷新响应乱序覆盖画布
   const createQueueRef = useRef<Promise<void>>(Promise.resolve());
   // 首次进入画布时把视图对准内容，避免布局坐标从 (120,120) 开始时整张图缩在左上角
@@ -788,7 +802,6 @@ export function WhiteboardEditor({
       scheduleIdleCoverRef.current();
     }
     const merged = mergeMutationIntoRefs(delta);
-    skipNextAutoSyncRef.current = true;
     onBoardMutation(delta);
     if (!editor) {
       return;
@@ -1235,49 +1248,52 @@ export function WhiteboardEditor({
   }, [triggerConflictReload]);
 
   /** 把当前挂起的结构化节点编辑一次性提交给后端，按顺序合并响应里的重排增量 */
-  const runPendingShapeUpdates = useCallback(async () => {
-    const updates = [...pendingShapeSyncRef.current];
-    pendingShapeSyncRef.current.clear();
-    if (updates.length === 0) {
-      return;
-    }
-    let collected: BoardMutationDelta | null = null;
-    let abortedByConflict = false;
-    for (const [id, update] of updates) {
-      if (abortedByConflict) {
-        break;
+  const runPendingShapeUpdates = useCallback((): Promise<void> => {
+    const previous = shapeSavePromiseRef.current;
+    let tracked: Promise<void>;
+    tracked = (async () => {
+      // 上一轮在途请求完成后再收集本轮挂起项，避免两轮请求携带同一个 expectedRevision 触发 409
+      if (previous) {
+        await previous.catch(() => undefined);
       }
-      try {
-        const response = await api.updateShape(id, {
-          ...update,
-          expectedRevision: boardRevisionRef.current
-        });
-        // 连续提交多个节点编辑时立即推进 revision，避免第二个请求仍带旧版本
-        if (response.revision !== undefined) {
-          boardRevisionRef.current = Math.max(boardRevisionRef.current, response.revision);
-          notifyRevisionChange(response.revision);
+      const updates = [...pendingShapeSyncRef.current];
+      pendingShapeSyncRef.current.clear();
+      if (updates.length === 0) {
+        return;
+      }
+      let collected: BoardMutationDelta | null = null;
+      let abortedByConflict = false;
+      for (const [id, update] of updates) {
+        if (abortedByConflict) {
+          break;
         }
-        collected = combineBoardDeltas(collected, response);
-      } catch (error) {
-        if (reportMutationError(error, "节点保存失败")) {
-          abortedByConflict = true;
+        try {
+          const response = await api.updateShape(id, {
+            ...update,
+            expectedRevision: boardRevisionRef.current
+          });
+          // 连续提交多个节点编辑时立即推进 revision，避免第二个请求仍带旧版本
+          if (response.revision !== undefined) {
+            boardRevisionRef.current = Math.max(boardRevisionRef.current, response.revision);
+            notifyRevisionChange(response.revision);
+          }
+          collected = combineBoardDeltas(collected, response);
+        } catch (error) {
+          if (reportMutationError(error, "节点保存失败")) {
+            abortedByConflict = true;
+          }
         }
       }
-    }
-    const task = (async () => {
       if (!collected) {
         return;
       }
       const editor = editorRef.current;
-      const delta = collected;
       if (editor?.getEditingShapeId()) {
-        deferredMutationRef.current = combineBoardDeltas(deferredMutationRef.current, delta);
+        deferredMutationRef.current = combineBoardDeltas(deferredMutationRef.current, collected);
         return;
       }
-      await applyBoardMutationInternal(delta);
-    })();
-    let tracked: Promise<void>;
-    tracked = task.finally(() => {
+      await applyBoardMutationInternal(collected);
+    })().finally(() => {
       if (shapeSavePromiseRef.current === tracked) {
         shapeSavePromiseRef.current = null;
       }
@@ -1791,18 +1807,16 @@ export function WhiteboardEditor({
     if (!editorReady || hydratedBoardRef.current !== boardId || !mountedRef.current) {
       return;
     }
-    // 用户新建节点走 syncGraphDelta，跳过这次全量对账
-    if (skipNextAutoSyncRef.current) {
-      skipNextAutoSyncRef.current = false;
-      return;
-    }
 
     const editor = editorRef.current;
     if (!editor) {
       return;
     }
 
-    // 增量补齐后端新增的图形节点/连线；已有节点的数值由下一条 canvasRevision 对账 effect 负责
+    // 只响应外部刷新（canvasRevision / assets）触发的对账，不能把 shapes/edges 变化列入依赖：
+    // 本地拖拽缩放、挂起保存期间任何 store 合并都会改变 shapes 引用，全量同步会用旧尺寸覆盖画布
+    const latestShapes = shapesRef.current;
+    const latestEdges = edgesRef.current;
     let cancelled = false;
     const sync = async () => {
       suppressEditorEventsRef.current += 1;
@@ -1810,7 +1824,7 @@ export function WhiteboardEditor({
       let removed = 0;
       try {
         const viewport = renderViewportForEditor(editor);
-        synced = await syncGraphVisuals(editor, shapes, edges, layoutStyleRef.current, {
+        synced = await syncGraphVisuals(editor, latestShapes, latestEdges, layoutStyleRef.current, {
           updateExisting: false,
           viewport,
           keepExisting: visualExportActiveRef.current > 0
@@ -1824,7 +1838,7 @@ export function WhiteboardEditor({
           return;
         }
         // 后端已删除、但本地仍残留的结构图形节点/连线需一并清理
-        removed = removeOrphanShapes(editor, shapes, edges, assets,
+        removed = removeOrphanShapes(editor, latestShapes, latestEdges, assets,
           freeShapeRawIds(currentElements), knownCanvasIdsRef.current);
         seedSyncedShapes(editor);
         lastSyncedViewportRef.current = viewport;
@@ -1847,7 +1861,7 @@ export function WhiteboardEditor({
     return () => {
       cancelled = true;
     };
-  }, [assets, boardId, canvasRevision, edges, editorReady, queueSave, seedSyncedShapes, shapes, syncCanvasElements]);
+  }, [assets, boardId, canvasRevision, editorReady, queueSave, seedSyncedShapes, syncCanvasElements]);
 
   // AI 任务完成后把新生成的图片资产并入画布
   useEffect(() => {
@@ -1885,8 +1899,9 @@ export function WhiteboardEditor({
       suppressEditorEventsRef.current += 1;
       let updated = 0;
       try {
+        // 只读取本次对账时刻的最新数据，effect 本身只由 canvasRevision 等外部信号触发
         const viewport = renderViewportForEditor(editor);
-        updated = await syncGraphVisuals(editor, shapes, edges, layoutStyleRef.current, {
+        updated = await syncGraphVisuals(editor, shapesRef.current, edgesRef.current, layoutStyleRef.current, {
           baseline: syncedShapeRef.current,
           viewport,
           keepExisting: visualExportActiveRef.current > 0
@@ -1909,7 +1924,7 @@ export function WhiteboardEditor({
     return () => {
       cancelled = true;
     };
-  }, [canvasRevision, editorReady, shapes, edges, boardId, queueSave, seedSyncedShapes]);
+  }, [canvasRevision, editorReady, boardId, queueSave, seedSyncedShapes]);
 
   // 清空画布：CLEAR_CANVAS 任务完成时清空 tldraw 全部元素，并保存空快照
   useEffect(() => {
@@ -1989,11 +2004,16 @@ export function WhiteboardEditor({
     if (isSubtreeDragActive(editor)) {
       return;
     }
+    // 改宽预览期间后代位置只是临时跟随，不算用户编辑；只回写被拖拽节点自身
+    const previewShapeId = getResizePreviewShapeId(editor);
     for (const shape of editor.getCurrentPageShapes()) {
       if (shape.type !== "geo" && shape.type !== "mindmap-node") {
         continue;
       }
       const rawId = String(shape.id).replace(/^shape:/, "");
+      if (previewShapeId !== null && rawId !== previewShapeId) {
+        continue;
+      }
       if (!UUID_PATTERN.test(rawId) || !backendShapeIdsRef.current.has(rawId)) {
         continue;
       }
@@ -2020,10 +2040,21 @@ export function WhiteboardEditor({
       });
     }
     if (pendingShapeSyncRef.current.size > 0 && shapeSyncTimerRef.current == null) {
-      shapeSyncTimerRef.current = window.setTimeout(() => {
+      const flushWhenIdle = () => {
+        if (!mountedRef.current) {
+          shapeSyncTimerRef.current = null;
+          return;
+        }
+        // 拖拽缩放和原地编辑文字期间先不提交：逻辑图 fork 节点改尺寸/标题后后端会重排分量，
+        // 若还在操作中就回写节点坐标，会与当前拖拽或光标互相覆盖，连线也会来回跳
+        if (editor.isIn("select.resizing") || editor.getEditingShapeId()) {
+          shapeSyncTimerRef.current = window.setTimeout(flushWhenIdle, 150);
+          return;
+        }
         shapeSyncTimerRef.current = null;
         void runPendingShapeUpdates();
-      }, 500);
+      };
+      shapeSyncTimerRef.current = window.setTimeout(flushWhenIdle, 500);
     }
   }, [runPendingShapeUpdates]);
 
@@ -2062,7 +2093,11 @@ export function WhiteboardEditor({
       return;
     }
     setSubtreeDragEnd(editor, () => seedSyncedShapes(editor));
-    return () => clearSubtreeDragEnd(editor);
+    setResizePreviewEnd(editor, () => seedSyncedShapes(editor));
+    return () => {
+      clearSubtreeDragEnd(editor);
+      clearResizePreviewEnd(editor);
+    };
   }, [editorReady, seedSyncedShapes]);
 
   /**
@@ -2079,16 +2114,18 @@ export function WhiteboardEditor({
     }
     setStructureContext(editor, { shapes, edges });
     setReorderCommit(editor, (plan) => {
-      void api.reorderChildren(boardId, {
-        parentId: plan.parentId,
-        children: plan.children.map((child) => ({ edgeId: child.edgeId, side: child.side })),
-        expectedRevision: boardRevisionRef.current
-      })
-        .then((delta) => applyBoardMutationInternal(delta))
-        .catch((err) => reportMutationError(err, "调整顺序失败"));
+      void (async () => {
+        await flushPendingShapeEdits();
+        const delta = await api.reorderChildren(boardId, {
+          parentId: plan.parentId,
+          children: plan.children.map((child) => ({ edgeId: child.edgeId, side: child.side })),
+          expectedRevision: boardRevisionRef.current
+        });
+        await applyBoardMutationInternal(delta);
+      })().catch((err) => reportMutationError(err, "调整顺序失败"));
     });
     return () => clearReorderCommit(editor);
-  }, [applyBoardMutationInternal, boardId, edges, editorReady, reportMutationError, shapes]);
+  }, [applyBoardMutationInternal, boardId, edges, editorReady, flushPendingShapeEdits, reportMutationError, shapes]);
 
   const onMount = useCallback((editor: TldrawEditor) => {
     editorRef.current = editor;
@@ -2111,13 +2148,22 @@ export function WhiteboardEditor({
     if (!editor) {
       return;
     }
+    // 选中态存在 session 域的 instance_page_state 里，只监听 document 收不到点选/取消选中，
+    // 会出现属性面板、导出选中项、AI 选中上下文要等拖动节点触发 document 变更后才更新。
+    let lastHasSelection: boolean | null = null;
+    let lastKey: string | null = null;
     const sync = () => {
-      setHasCanvasSelection(editor.getSelectedShapeIds().length > 0);
+      const selectedIds = editor.getSelectedShapeIds();
+      const hasSelection = selectedIds.length > 0;
+      if (hasSelection !== lastHasSelection) {
+        lastHasSelection = hasSelection;
+        setHasCanvasSelection(hasSelection);
+      }
       if (!onSelectionChange) {
         return;
       }
-      const shapeIds = new Set<string>();
-      for (const id of editor.getSelectedShapeIds()) {
+      const shapeIds: string[] = [];
+      for (const id of selectedIds) {
         const shape = editor.getShape(id);
         if (!shape) {
           continue;
@@ -2125,15 +2171,25 @@ export function WhiteboardEditor({
         if (shape.type === "geo" || shape.type === "mindmap-node") {
           const rawId = String(id).replace(/^shape:/, "");
           if (UUID_PATTERN.test(rawId) && backendShapeIdsRef.current.has(rawId)) {
-            shapeIds.add(rawId);
+            shapeIds.push(rawId);
           }
         }
       }
-      onSelectionChange({ shapeIds: [...shapeIds] });
+      shapeIds.sort();
+      const key = shapeIds.join(",");
+      if (key === lastKey) {
+        return;
+      }
+      lastKey = key;
+      onSelectionChange({ shapeIds });
     };
     sync();
-    const unlisten = editor.store.listen(sync, { scope: "document" });
-    return () => unlisten();
+    const unlistenDocument = editor.store.listen(sync, { scope: "document" });
+    const unlistenSession = editor.store.listen(sync, { scope: "session" });
+    return () => {
+      unlistenDocument();
+      unlistenSession();
+    };
   }, [editorReady, onSelectionChange]);
 
   // 工具按钮的高亮状态：只跟踪工具栏切换，键盘快捷键切换不在此处同步
@@ -2221,10 +2277,16 @@ export function WhiteboardEditor({
 
   /** 串行执行新建/删除请求：连续点击时按点击顺序提交，避免响应乱序覆盖画布 */
   const enqueueCreate = useCallback((run: () => Promise<void>) => {
-    const next = createQueueRef.current.catch(() => undefined).then(run);
+    const next = createQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        // 结构操作前先落盘挂起的节点编辑，避免后端按旧尺寸/旧 revision 重排或直接 409
+        await flushPendingShapeEdits();
+        await run();
+      });
     createQueueRef.current = next.catch(() => undefined);
     return next;
-  }, []);
+  }, [flushPendingShapeEdits]);
 
   /** 新建节点：无选中时创建根节点，选中 1 个节点时在其下新建子节点 */
   const addChildNode = useCallback(async () => {
@@ -2441,6 +2503,10 @@ export function WhiteboardEditor({
       deleteShapesForced(editor, serverDeleteIds);
     }
     if (shapeIdsToDelete.length > 0) {
+      // 即将删除的节点不再回写尺寸，避免删除请求和挂起的 PATCH 竞争（PATCH 会 404 并把节点短暂同步回来）
+      for (const shapeId of shapeIdsToDelete) {
+        pendingShapeSyncRef.current.delete(shapeId);
+      }
       // 节点删除会连带子树/连线并重排分量：串行提交并按响应顺序合并增量
       void enqueueCreate(async () => {
         for (const shapeId of shapeIdsToDelete) {
@@ -2526,12 +2592,15 @@ export function WhiteboardEditor({
         return;
       }
       setCollapseBusy(true);
-      void api.setCollapsed(boardId, shapeId, collapsed, boardRevisionRef.current)
-        .then((delta) => applyBoardMutationInternal(delta))
+      void (async () => {
+        await flushPendingShapeEdits();
+        const delta = await api.setCollapsed(boardId, shapeId, collapsed, boardRevisionRef.current);
+        await applyBoardMutationInternal(delta);
+      })()
         .catch((err) => reportMutationError(err, "折叠失败"))
         .finally(() => setCollapseBusy(false));
     },
-    [applyBoardMutationInternal, boardId, collapseBusy, reportMutationError]
+    [applyBoardMutationInternal, boardId, collapseBusy, flushPendingShapeEdits, reportMutationError]
   );
   // 任务执行中禁止切换布局：后端落库与布局重排共用画布行锁，避免互相覆盖
   const taskRunning = tasks.some((task) => ACTIVE_TASK_STATUSES.has(task.status));
@@ -2545,6 +2614,7 @@ export function WhiteboardEditor({
     }
     setLayoutBusy(true);
     try {
+      await flushPendingShapeEdits();
       const adoption = await adoptFreeStructures(editor, boardId,
         { shapes: shapesRef.current, edges: edgesRef.current }, boardRevisionRef.current);
       if (adoption) {
@@ -2564,7 +2634,7 @@ export function WhiteboardEditor({
     } finally {
       setLayoutBusy(false);
     }
-  }, [applyBoardMutationInternal, boardId, layoutBusy, reportMutationError, taskRunning]);
+  }, [applyBoardMutationInternal, boardId, flushPendingShapeEdits, layoutBusy, reportMutationError, taskRunning]);
 
   /** 切换排布风格：后端立即重排并返回变更节点，编辑器直接合并增量并按新风格同步 */
   const changeLayout = useCallback(
@@ -2575,6 +2645,7 @@ export function WhiteboardEditor({
       }
       setLayoutBusy(true);
       try {
+        await flushPendingShapeEdits();
         // 切换前先纳管画布上手绘的图形与箭头，让它们参与布局
         const editor = editorRef.current;
         if (editor) {
@@ -2608,7 +2679,8 @@ export function WhiteboardEditor({
         setLayoutBusy(false);
       }
     },
-    [applyBoardMutationInternal, boardId, layoutBusy, onLayoutStyleChange, reportMutationError]
+    [applyBoardMutationInternal, boardId, flushPendingShapeEdits, layoutBusy, onLayoutStyleChange,
+      reportMutationError]
   );
 
   /** 统一视觉导出：PNG/SVG 可按整张/选中/透明导出，Markdown 只导出结构化节点。 */
@@ -2760,6 +2832,16 @@ export function WhiteboardEditor({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [toolbarHidden, setToolbarHidden] = useState(false);
+  // 状态提示条可隐藏：收起后只留一个小图标按钮，避免提示文字遮挡节点文字
+  const [statusOpen, setStatusOpen] = useState(() => (typeof window === "undefined" ? true : loadStatusOpen()));
+  const toggleStatusOpen = useCallback((next: boolean) => {
+    setStatusOpen(next);
+    try {
+      window.localStorage.setItem(STATUS_OPEN_KEY, next ? "1" : "0");
+    } catch {
+      // 存储失败只影响刷新后的默认状态，当前会话仍然生效
+    }
+  }, []);
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -3041,13 +3123,32 @@ export function WhiteboardEditor({
         </div>
         )}
 
-        <div className={`absolute left-4 z-20 max-w-[26rem] rounded-lg border border-ink/10 bg-white/95 px-3 py-2 text-xs text-ink/60 shadow-sm backdrop-blur ${toolbarHidden ? "top-16" : "top-24"}`}>
-          <div className="flex items-center gap-2">
-            <Shield className="h-3.5 w-3.5" />
-            <span>{message}</span>
+        {statusOpen ? (
+          <div className={`absolute left-4 z-20 flex max-w-[26rem] items-start gap-2 rounded-lg border border-ink/10 bg-white/95 px-3 py-2 text-xs text-ink/60 shadow-sm backdrop-blur ${toolbarHidden ? "top-16" : "top-24"}`}>
+            <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="break-words">{message}</div>
+              <div className="mt-1 text-[11px] text-ink/45">{saveStatusText(saveStatus)}</div>
+            </div>
+            <IconButton
+              className="h-6 w-6 shrink-0"
+              title="隐藏状态提示"
+              aria-label="隐藏状态提示"
+              onClick={() => toggleStatusOpen(false)}
+            >
+              <X className="h-3.5 w-3.5" />
+            </IconButton>
           </div>
-          <div className="mt-1 text-[11px] text-ink/45">{saveStatusText(saveStatus)}</div>
-        </div>
+        ) : (
+          <IconButton
+            className={`absolute left-4 z-20 h-8 w-8 ${toolbarHidden ? "top-16" : "top-24"}`}
+            title="显示状态提示"
+            aria-label="显示状态提示"
+            onClick={() => toggleStatusOpen(true)}
+          >
+            <Shield className="h-3.5 w-3.5" />
+          </IconButton>
+        )}
 
         <div className="absolute inset-0">
           <Tldraw
@@ -3058,7 +3159,7 @@ export function WhiteboardEditor({
             className="h-full w-full"
             shapeUtils={whiteboardShapeUtils}
             bindingUtils={whiteboardBindingUtils}
-            components={{ ContextMenu: CanvasOnlyContextMenu }}
+            components={{ ContextMenu: CanvasOnlyContextMenu, SelectionForeground: LogicSelectionForeground }}
           />
           {taskRunning || importBusy ? (
             <div

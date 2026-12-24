@@ -95,3 +95,28 @@ textarea {
 .tl-shape[data-shape-type="geo"] .tl-svg-container {
   filter: drop-shadow(0 2px 4px rgba(23, 32, 38, 0.10));
 }
+
+/*
+ * 缩放光标：Tailwind preflight 的 `button, [role="button"] { cursor: pointer; }`
+ * 会覆盖 tldraw 缩放手柄 <rect role="button" cursor="..."> 上的光标，
+ * 导致悬停/拖动边框一直显示手型。这里用更具体的选择器按手柄方向还原缩放光标。
+ */
+.tl-canvas .tl-resize-handle[role="button"][data-testid="selection.resize.top"],
+.tl-canvas .tl-resize-handle[role="button"][data-testid="selection.resize.bottom"] {
+  cursor: ns-resize;
+}
+
+.tl-canvas .tl-resize-handle[role="button"][data-testid="selection.resize.left"],
+.tl-canvas .tl-resize-handle[role="button"][data-testid="selection.resize.right"] {
+  cursor: ew-resize;
+}
+
+.tl-canvas .tl-resize-handle[role="button"][data-testid="selection.target.top-left"],
+.tl-canvas .tl-resize-handle[role="button"][data-testid="selection.target.bottom-right"] {
+  cursor: nwse-resize;
+}
+
+.tl-canvas .tl-resize-handle[role="button"][data-testid="selection.target.top-right"],
+.tl-canvas .tl-resize-handle[role="button"][data-testid="selection.target.bottom-left"] {
+  cursor: nesw-resize;
+}

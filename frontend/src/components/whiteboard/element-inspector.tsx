@@ -66,6 +66,54 @@ const dashLabel: Record<string, string> = {
   draw: "手绘"
 };
 
+const EMPTY_KEYS = new Set<string>();
+const GEO_PATCH_KEYS = new Set(["geo", "color", "fill", "dash", "w", "h"]);
+const ARROW_PATCH_KEYS = new Set(["color", "dash", "arrowheadStart", "arrowheadEnd"]);
+
+/** 尺寸输入：编辑期间只改本地草稿，失焦或回车后一次性提交，避免清空/逐字输入时触发中间尺寸抖动 */
+function SizeInput({ label, value, onCommit }: { label: string; value: number; onCommit: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(Math.round(value)));
+
+  useEffect(() => {
+    setDraft(String(Math.round(value)));
+  }, [value]);
+
+  const commit = () => {
+    const parsed = Number(draft);
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(Math.round(value)));
+      return;
+    }
+    const next = Math.max(40, Math.round(parsed));
+    setDraft(String(next));
+    if (next !== Math.round(value)) {
+      onCommit(next);
+    }
+  };
+
+  return (
+    <label className="flex items-center gap-1">
+      {label}
+      <input
+        type="number"
+        value={draft}
+        min={40}
+        className="w-16 rounded border border-ink/15 px-1 py-0.5"
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.currentTarget.blur();
+          } else if (event.key === "Escape") {
+            setDraft(String(Math.round(value)));
+            event.currentTarget.blur();
+          }
+        }}
+      />
+    </label>
+  );
+}
+
 export function ElementInspector({ editor }: ElementInspectorProps) {
   const [selected, setSelected] = useState<SelectedInfo | null>(null);
 
@@ -73,12 +121,29 @@ export function ElementInspector({ editor }: ElementInspectorProps) {
     if (!editor) {
       return;
     }
+    // 选中态存在 session 域的 instance_page_state 里，document 域监听收不到点击选中/取消选中
+    let lastKey = "";
     const sync = () => {
-      setSelected(inspect(editor));
+      const next = inspect(editor);
+      const key = next
+        ? [
+            next.count, next.geo, next.dash, next.arrowStart, next.arrowEnd, next.color,
+            Math.round(next.width), Math.round(next.height)
+          ].join("|")
+        : "";
+      if (key === lastKey) {
+        return;
+      }
+      lastKey = key;
+      setSelected(next);
     };
     sync();
-    const unlisten = editor.store.listen(sync, { scope: "document" });
-    return () => unlisten();
+    const unlistenDocument = editor.store.listen(sync, { scope: "document" });
+    const unlistenSession = editor.store.listen(sync, { scope: "session" });
+    return () => {
+      unlistenDocument();
+      unlistenSession();
+    };
   }, [editor]);
 
   const patch = useCallback(
@@ -90,27 +155,38 @@ export function ElementInspector({ editor }: ElementInspectorProps) {
       if (ids.length === 0) {
         return;
       }
-      editor.updateShapes(
-        ids.map((id) => {
+      const updates = ids
+        .map((id) => {
           const shape = editor.getShape(id);
           if (!shape) {
             return null;
           }
-          const isArrow = shape.type === "arrow";
-          const props = { ...(shape.props as Record<string, unknown>), ...patchProps };
-          // 箭头样式与常规样式分开处理
-          const normalized = isArrow ? props : props;
-          void normalized;
-          return { id, type: shape.type, props };
+          // 按图形类型过滤可写属性：箭头没有 w/h/geo/fill，混选时不能把非法属性写进 schema
+          const allowed = shape.type === "arrow"
+            ? ARROW_PATCH_KEYS
+            : shape.type === "geo" ? GEO_PATCH_KEYS : EMPTY_KEYS;
+          const filtered: Record<string, unknown> = {};
+          for (const [key, value] of Object.entries(patchProps)) {
+            if (allowed.has(key)) {
+              filtered[key] = value;
+            }
+          }
+          if (Object.keys(filtered).length === 0) {
+            return null;
+          }
+          return { id, type: shape.type, props: { ...(shape.props as Record<string, unknown>), ...filtered } };
         })
-      );
+        .filter((update): update is NonNullable<typeof update> => update !== null);
+      if (updates.length > 0) {
+        editor.updateShapes(updates);
+      }
     },
     [editor]
   );
 
   const setSize = useCallback(
     (dim: "w" | "h", value: number) => {
-      patch({ [dim]: Math.max(40, value) });
+      patch({ [dim]: value });
     },
     [patch]
   );
@@ -281,29 +357,13 @@ export function ElementInspector({ editor }: ElementInspectorProps) {
           </GhostButton>
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="w-8 text-ink/55">尺寸</span>
-          <label className="flex items-center gap-1">
-            宽
-            <input
-              type="number"
-              value={Math.round(selected.width)}
-              min={40}
-              className="w-16 rounded border border-ink/15 px-1 py-0.5"
-              onChange={(event) => setSize("w", Number(event.target.value))}
-            />
-          </label>
-          <label className="flex items-center gap-1">
-            高
-            <input
-              type="number"
-              value={Math.round(selected.height)}
-              min={40}
-              className="w-16 rounded border border-ink/15 px-1 py-0.5"
-              onChange={(event) => setSize("h", Number(event.target.value))}
-            />
-          </label>
-        </div>
+        {canShape ? (
+          <div className="flex items-center gap-2">
+            <span className="w-8 text-ink/55">尺寸</span>
+            <SizeInput label="宽" value={selected.width} onCommit={(value) => setSize("w", value)} />
+            <SizeInput label="高" value={selected.height} onCommit={(value) => setSize("h", value)} />
+          </div>
+        ) : null}
       </div>
     </div>
   );

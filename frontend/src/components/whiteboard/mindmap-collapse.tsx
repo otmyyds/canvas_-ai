@@ -26,8 +26,10 @@ type MindmapCollapseProps = {
 
 /** 按钮中心与节点边缘的屏幕像素间距 */
 const HANDLE_GAP = 12;
-/** 悬浮判定在节点包围盒外扩的屏幕像素：要盖住按钮（间距 + 半径）并留出手感 */
-const HOVER_PADDING = 26;
+/** 再向外让出的屏幕像素：右/左边框中间是缩放热区，按钮不要压住它（热区半宽约 4.5px） */
+const RESIZE_HANDLE_CLEARANCE = 5;
+/** 悬浮判定在节点包围盒外扩的屏幕像素：要盖住按钮（间距 + 半径 + 让位）并留出手感 */
+const HOVER_PADDING = 32;
 /**
  * 按钮随画布缩放的上下限。
  * 按钮是固定屏幕尺寸的覆盖层，缩放到多棵树时节点间距按比例变小，固定 24px 的角标会互相重叠；
@@ -136,7 +138,7 @@ export function MindmapCollapse({ editor, shapes, edges, busy, onToggle }: Mindm
     // 角标与间距一起按相机缩放，节点密集时不会互相压住
     const zoom = editor.getZoomLevel();
     const scale = Math.min(MAX_HANDLE_SCALE, Math.max(MIN_HANDLE_SCALE, zoom));
-    const gap = HANDLE_GAP * scale;
+    const gap = HANDLE_GAP * scale + RESIZE_HANDLE_CLEARANCE;
     const layouts: HandleLayout[] = [];
     // 只遍历当前已挂载（视口裁剪后）的图形，避免相机事件扫描万级节点
     for (const mounted of editor.getCurrentPageShapes()) {

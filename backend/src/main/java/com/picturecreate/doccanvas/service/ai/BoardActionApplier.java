@@ -143,6 +143,8 @@ public class BoardActionApplier {
         List<BoardEdge> createdEdgeList = new ArrayList<>();
         Set<UUID> createdIds = new HashSet<>();
         Set<UUID> updatedIds = new HashSet<>();
+        // 本批标题被改动的节点：AI 没有浏览器测量值，改标题后按后端估算重新贴合文字
+        Set<String> refitTitleIds = new HashSet<>();
         int createdShapes = 0;
         int createdEdges = 0;
         int updatedShapes = 0;
@@ -185,6 +187,9 @@ public class BoardActionApplier {
                         if (outcome.relayout()) {
                             updatedIds.add(outcome.shapeId());
                         }
+                        if (outcome.titleChanged()) {
+                            refitTitleIds.add(outcome.shapeId().toString());
+                        }
                     } else {
                         skipped++;
                     }
@@ -203,7 +208,7 @@ public class BoardActionApplier {
         }
         List<Shape> relocatedShapes = List.of();
         if (!createdIds.isEmpty() || !updatedIds.isEmpty()) {
-            relocatedShapes = relayoutTouched(board, createdIds, updatedIds);
+            relocatedShapes = relayoutTouched(board, createdIds, updatedIds, refitTitleIds);
         }
         revisionService.bump(board);
         return new ApplyReport(createdShapes, createdEdges, updatedShapes, deletedShapes, skipped,
@@ -355,30 +360,27 @@ public class BoardActionApplier {
                         || deletedSet.contains(edge.getToShapeId().toString()))
                 .map(BoardEdge::getId)
                 .toList();
+        // 删除前记录原分量节点状态，删除并重排后只回传位置/尺寸确实变化的节点
+        Map<UUID, NodeSnapshot> before = snapshotShapes(graph, component);
         // 子树可能包含上千个节点：逐条 deleteAll/deleteAllById 会先按 id 查询再逐条删除，
         // 删除大子树时非常慢；这里直接按 id 集合批量删连线与节点。
         edgeRepository.deleteByBoardIdAndEndpointIn(boardId, deletedIds);
         shapeRepository.deleteByBoardIdAndIdIn(boardId, deletedIds);
 
-        // 删除后分量可能拆成多块：每块按删除前的包围盒锚定，原地整理
+        // 删除后分量可能拆成多块：每块按删除前的包围盒锚定，原地整理；只回传位置真正变化的节点
         Graph after = loadGraph(boardId);
         Set<String> visible = visibleNodes(after);
-        Map<UUID, Shape> changedById = new LinkedHashMap<>();
+        List<Shape> changed = new ArrayList<>();
         for (List<String> group : after.components()) {
             List<String> shown = visibleIn(visible, group);
             if (shown.isEmpty() || !componentSet.containsAll(group)) {
                 continue;
             }
-            double[] old = boundsOf(graph, shown);
-            ComponentLayout layout = layoutComponent(board, after, shown);
-            placeAnchored(after, shown, layout, old);
-            for (Shape shape : shapesOf(after, shown)) {
-                changedById.put(shape.getId(), shape);
-            }
+            changed.addAll(layoutAndDiff(board, after, shown, Set.of(), before));
         }
         revisionService.bump(board);
         log.info("删除节点：boardId={} shapeId={} 连带删除={} mindmap={}", boardId, shapeId, deletedIds.size(), mindmap);
-        return new DeleteResult(deletedIds, removedEdgeIds, new ArrayList<>(changedById.values()), board.getRevision());
+        return new DeleteResult(deletedIds, removedEdgeIds, changed, board.getRevision());
     }
 
     /**
@@ -431,12 +433,12 @@ public class BoardActionApplier {
         if (component.isEmpty()) {
             return new ReorderResult(ordered, List.of(), board.getRevision());
         }
-        double[] old = boundsOf(graph, component);
-        ComponentLayout layout = layoutComponent(board, graph, component);
-        placeAnchored(graph, component, layout, old);
+        Map<UUID, NodeSnapshot> before = snapshotShapes(graph, component);
+        List<Shape> changed = layoutAndDiff(board, graph, component, Set.of(), before);
         revisionService.bump(board);
-        log.info("调整同级顺序：boardId={} parentId={} 子节点={}", boardId, parentId, ordered.size());
-        return new ReorderResult(ordered, shapesOf(graph, component), board.getRevision());
+        log.info("调整同级顺序：boardId={} parentId={} 子节点={} 变更节点={}", boardId, parentId, ordered.size(),
+                changed.size());
+        return new ReorderResult(ordered, changed, board.getRevision());
     }
 
     /**
@@ -461,12 +463,10 @@ public class BoardActionApplier {
         if (component.isEmpty()) {
             return new CollapseResult(shape, List.of(shape), board.getRevision());
         }
-        double[] old = boundsOf(graph, component);
-        ComponentLayout layout = layoutComponent(board, graph, component);
-        placeAnchored(graph, component, layout, old);
-        log.info("切换节点折叠：boardId={} shapeId={} collapsed={} 可见节点={}",
-                boardId, shapeId, collapsed, component.size());
-        List<Shape> changed = shapesOf(graph, component);
+        Map<UUID, NodeSnapshot> before = snapshotShapes(graph, component);
+        List<Shape> changed = new ArrayList<>(layoutAndDiff(board, graph, component, Set.of(), before));
+        log.info("切换节点折叠：boardId={} shapeId={} collapsed={} 可见节点={} 变更节点={}",
+                boardId, shapeId, collapsed, component.size(), changed.size());
         if (changed.stream().noneMatch(item -> item.getId().equals(shape.getId()))) {
             changed.add(shape);
         }
@@ -475,21 +475,27 @@ public class BoardActionApplier {
 
     /**
      * 用户修改节点标题：按新文字重新计算尺寸，只重排标题所在连通分量。
-     * 位置/尺寸不采用前端提交值，布局会按标题重新计算，避免局部尺寸和新文字不一致。
+     * 手动尺寸的逻辑图 fork 节点采用前端按浏览器排版测量后的宽高（后端估算可能多算一行），
+     * 自动尺寸节点仍由布局按新文字重新贴合；其他手动节点保持原尺寸不变。
      * 调用方负责开启事务。
      */
     @Transactional
-    public TitleUpdateResult updateTitleForUser(UUID boardId, UUID shapeId, String title, String visualJson) {
+    public TitleUpdateResult updateTitleForUser(UUID boardId, UUID shapeId, String title, String visualJson,
+            double width, double height) {
         Board board = boardRepository.findByIdForUpdate(boardId)
                 .orElseThrow(() -> new IllegalStateException("画布不存在：" + boardId));
         Shape shape = shapeRepository.findById(shapeId)
                 .filter(found -> found.getBoardId().equals(boardId))
                 .orElseThrow(() -> new IllegalArgumentException("节点不存在：" + shapeId));
-        shape.applyUserEdit(title, shape.getX(), shape.getY(), shape.getWidth(), shape.getHeight());
+        // 仅手动尺寸节点采用前端提交的宽高；自动尺寸节点交给布局按标题重新贴合
+        boolean trustSubmittedSize = shape.isManualSize() && board.getLayoutStyle() == BoardLayoutStyle.LOGIC;
+        double nextWidth = trustSubmittedSize ? width : shape.getWidth();
+        double nextHeight = trustSubmittedSize ? height : shape.getHeight();
+        shape.applyUserEdit(title, shape.getX(), shape.getY(), nextWidth, nextHeight);
         if (visualJson != null) {
             shape.applyVisual(visualJson);
         }
-        List<Shape> changed = new ArrayList<>(relayoutComponent(board, shapeId));
+        List<Shape> changed = new ArrayList<>(relayoutComponent(board, shapeId, Set.of()));
         if (changed.stream().noneMatch(item -> item.getId().equals(shape.getId()))) {
             changed.add(shape);
         }
@@ -499,30 +505,47 @@ public class BoardActionApplier {
     }
 
     /**
-     * 用户手动调整逻辑图 fork 节点尺寸后，由服务端按文字排版范围夹紧。
+     * 用户手动调整逻辑图 fork 节点尺寸后：
+     * - 按文字排版范围夹紧尺寸；
+     * - 重排所属分量，让父子间距始终保持固定值，避免节点拉宽后压住相邻节点导致连线反折/消失。
      * 非逻辑图分量不处理，保持普通 geo 节点自由尺寸语义。
+     * 返回重排后受影响可见节点，供前端增量同步位置与连线。
      */
-    public void clampManualForkSize(UUID boardId, Shape shape) {
+    public List<Shape> applyManualForkResize(UUID boardId, Shape shape) {
         Board board = boardRepository.findById(boardId).orElse(null);
         if (board == null || board.getLayoutStyle() != BoardLayoutStyle.LOGIC) {
-            return;
+            return List.of();
         }
         Graph graph = loadGraph(boardId);
         String id = shape.getId().toString();
         if (!graph.shapeById().containsKey(id)) {
-            return;
+            return List.of();
         }
-        List<String> component = componentOf(graph, id);
-        if (!isLogicForkComponent(board, graph, component)) {
-            return;
+        List<String> fullComponent = componentOf(graph, id);
+        if (!isLogicForkComponent(board, graph, fullComponent)) {
+            return List.of();
         }
-        NodeSizeEstimator.NodeSize size = NodeSizeEstimator.clampFork(
+        NodeSizeEstimator.NodeSize size = NodeSizeEstimator.clampManualFork(
                 shape.getTitle(), shape.getWidth(), shape.getHeight());
         shape.resizeTo(size.width(), size.height());
+        Shape graphShape = graph.shapeById().get(id);
+        if (graphShape != null && graphShape != shape) {
+            graphShape.resizeTo(size.width(), size.height());
+        }
+        List<String> component = visibleIn(visibleNodes(graph), fullComponent);
+        if (component.isEmpty()) {
+            return List.of();
+        }
+        // 布局前快照（此时被拖拽节点已是新尺寸）：只回传真正移动/改尺寸的节点
+        Map<UUID, NodeSnapshot> before = snapshotShapes(graph, component);
+        List<Shape> changed = layoutAndDiff(board, graph, component, Set.of(), before);
+        log.info("手动调整尺寸后重排分量：boardId={} shapeId={} 可见节点={} 变更节点={}",
+                boardId, id, component.size(), changed.size());
+        return changed;
     }
 
     /** 只重排指定节点所在连通分量，按原包围盒锚定，避免整张画布重排 */
-    private List<Shape> relayoutComponent(Board board, UUID shapeId) {
+    private List<Shape> relayoutComponent(Board board, UUID shapeId, Set<String> refitTitleIds) {
         Graph graph = loadGraph(board.getId());
         String id = shapeId.toString();
         if (!graph.shapeById().containsKey(id)) {
@@ -532,11 +555,39 @@ public class BoardActionApplier {
         if (component.isEmpty()) {
             return List.of();
         }
+        Map<UUID, NodeSnapshot> before = snapshotShapes(graph, component);
+        List<Shape> changed = layoutAndDiff(board, graph, component, refitTitleIds, before);
+        log.info("标题变更重排分量：boardId={} shapeId={} 可见节点={} 变更节点={}",
+                board.getId(), shapeId, component.size(), changed.size());
+        return changed;
+    }
+
+    /** 记录布局前节点状态，用于布局后过滤未变化的节点 */
+    private Map<UUID, NodeSnapshot> snapshotShapes(Graph graph, List<String> ids) {
+        Map<UUID, NodeSnapshot> before = new HashMap<>();
+        for (Shape shape : shapesOf(graph, ids)) {
+            before.put(shape.getId(), NodeSnapshot.of(shape));
+        }
+        return before;
+    }
+
+    /**
+     * 按旧包围盒锚定重排分量，并只返回与布局前快照相比真正变化的节点。
+     * 大画布上未受影响的节点占多数，避免把整个连通分量都序列化回传。
+     */
+    private List<Shape> layoutAndDiff(Board board, Graph graph, List<String> component,
+            Set<String> refitTitleIds, Map<UUID, NodeSnapshot> before) {
         double[] old = boundsOf(graph, component);
-        ComponentLayout layout = layoutComponent(board, graph, component);
+        ComponentLayout layout = layoutComponent(board, graph, component, refitTitleIds);
         placeAnchored(graph, component, layout, old);
-        log.info("标题变更重排分量：boardId={} shapeId={} 可见节点={}", board.getId(), shapeId, component.size());
-        return shapesOf(graph, component);
+        List<Shape> changed = new ArrayList<>();
+        for (Shape shape : shapesOf(graph, component)) {
+            NodeSnapshot snapshot = before.get(shape.getId());
+            if (snapshot == null || !snapshot.sameAs(shape)) {
+                changed.add(shape);
+            }
+        }
+        return changed;
     }
 
     /** 按节点 id 从图中取出实体列表，保持传入顺序 */
@@ -713,7 +764,8 @@ public class BoardActionApplier {
      * - 全新分量与孤立新节点：放到画布已有内容右侧；
      * - 未受影响的分量不动。
      */
-    private List<Shape> relayoutTouched(Board board, Set<UUID> createdIds, Set<UUID> updatedIds) {
+    private List<Shape> relayoutTouched(Board board, Set<UUID> createdIds, Set<UUID> updatedIds,
+            Set<String> refitTitleIds) {
         // 不再显式 flush：紧随其后的查询会按 FlushMode.AUTO 自动刷出本批写入
         Graph graph = loadGraph(board.getId());
         // 布局前快照：布局只修改实体字段，布局后对比即可得到真正移动/缩放的节点
@@ -802,7 +854,7 @@ public class BoardActionApplier {
         for (List<String> component : anchored) {
             // 锚点按重排前的包围盒计算，避免 fork 收缩后整块位移
             double[] old = existingBoundsOfComponent(graph, component, newIds);
-            ComponentLayout layout = layoutComponent(board, graph, component);
+            ComponentLayout layout = layoutComponent(board, graph, component, refitTitleIds);
             placeAnchored(graph, component, layout, old);
         }
         log.info("增量重排：boardId={} 原地分量={} 新分量={} 孤立新节点={}", board.getId(), anchored.size(),
@@ -854,6 +906,15 @@ public class BoardActionApplier {
      * 逻辑图 fork 节点按文字精确收缩（可大可小），其他节点按 geo 标签放大（保留用户手动放大）。
      */
     private void sizeComponent(Board board, Graph graph, List<String> component) {
+        sizeComponent(board, graph, component, Set.of());
+    }
+
+    /**
+     * @param refitTitleIds 本批标题刚被 AI 修改的节点：这些手动尺寸节点没有前端浏览器测量值，
+     *                      按后端估算重新夹紧；其余手动尺寸节点保留用户拖拽后的尺寸，
+     *                      避免后端字距估算误差把高度多撑一行
+     */
+    private void sizeComponent(Board board, Graph graph, List<String> component, Set<String> refitTitleIds) {
         // 是否为逻辑图非中心节点
         boolean fork = isLogicForkComponent(board, graph, component);
         for (String id : component) {
@@ -863,8 +924,9 @@ public class BoardActionApplier {
             }
             if (fork) {
                 if (shape.isManualSize()) {
-                    NodeSizeEstimator.NodeSize size = NodeSizeEstimator.clampFork(
-                            shape.getTitle(), shape.getWidth(), shape.getHeight());
+                    NodeSizeEstimator.NodeSize size = refitTitleIds.contains(id)
+                            ? NodeSizeEstimator.clampFork(shape.getTitle(), shape.getWidth(), shape.getHeight())
+                            : NodeSizeEstimator.clampManualFork(shape.getTitle(), shape.getWidth(), shape.getHeight());
                     shape.resizeTo(size.width(), size.height());
                 } else {
                     // 默认自动贴合文字
@@ -883,8 +945,13 @@ public class BoardActionApplier {
      * 逻辑图单根树走局部布局；多根树或其他风格返回全量结果，rootId 为 null。
      */
     private ComponentLayout layoutComponent(Board board, Graph graph, List<String> component) {
+        return layoutComponent(board, graph, component, Set.of());
+    }
+
+    private ComponentLayout layoutComponent(Board board, Graph graph, List<String> component,
+            Set<String> refitTitleIds) {
         // 先统一尺寸，后续布局与包围盒都使用最终尺寸
-        sizeComponent(board, graph, component);
+        sizeComponent(board, graph, component, refitTitleIds);
         // 记录节点的尺寸
         Map<String, double[]> sizes = sizesOf(graph, component);
         // 记录节点的层级
@@ -974,12 +1041,13 @@ public class BoardActionApplier {
         // 标题变长时同步放大尺寸
         shape.growTo(size.width(), size.height());
         // 标题变化也重排：逻辑图 fork 节点需要按新文字精确收缩，growTo 只能放大
+        boolean titleChanged = !shape.getTitle().equals(oldTitle);
         boolean relayout = shape.getLevel() != oldLevel
-                || !shape.getTitle().equals(oldTitle)
+                || titleChanged
                 || shape.getWidth() != oldWidth
                 || shape.getHeight() != oldHeight;
         log.info("更新节点：shapeId={} title={}", shapeId, shape.getTitle());
-        return new UpdateOutcome(true, relayout, shapeId);
+        return new UpdateOutcome(true, relayout, shapeId, titleChanged);
     }
 
     /** 连线：端点解析为真实 id，并校验两端都属于当前画布；返回落库后的连线，失败返回 null */
@@ -1324,9 +1392,9 @@ public class BoardActionApplier {
     private record ComponentLayout(Map<String, double[]> positions, String rootId) {
     }
 
-    private record UpdateOutcome(boolean applied, boolean relayout, UUID shapeId) {
+    private record UpdateOutcome(boolean applied, boolean relayout, UUID shapeId, boolean titleChanged) {
         static UpdateOutcome skipped() {
-            return new UpdateOutcome(false, false, null);
+            return new UpdateOutcome(false, false, null, false);
         }
     }
 }

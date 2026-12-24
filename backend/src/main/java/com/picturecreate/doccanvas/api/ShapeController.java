@@ -90,14 +90,20 @@ public class ShapeController {
         // 标题变化会影响节点尺寸和兄弟位置，交给布局服务按新文字重排所属分量；
         // 拖动、改色、改尺寸等普通编辑仍然只写字段，不触发布局。
         if (body.title() != null && !body.title().equals(shape.getTitle())) {
+            // 标题请求可以只带 title：缺省尺寸沿用当前值，避免 primitive 默认 0 把手动节点夹成最小尺寸
+            double width = body.width() != null ? body.width() : shape.getWidth();
+            double height = body.height() != null ? body.height() : shape.getHeight();
             var result = shapeEditService.updateTitle(shape.getBoardId(), user, body.expectedRevision(), shapeId,
-                    body.title(), visualJson);
+                    body.title(), visualJson, width, height);
             Shape saved = result.shape();
             log.info("修改图形节点标题：shapeId={} title={} pos=({},{}) size={}x{}", shapeId, saved.getTitle(),
                     saved.getX(), saved.getY(), saved.getWidth(), saved.getHeight());
             return Result.success(new BoardMutationResponse(result.revision(),
                     result.changedShapes().stream().map(ShapeResponse::from).toList(),
                     List.of(), List.of(), List.of()));
+        }
+        if (body.width() == null || body.height() == null) {
+            throw new IllegalArgumentException("缺少节点尺寸");
         }
         FieldUpdateResult result = shapeEditService.updateFields(shape.getBoardId(), user,
                 body.expectedRevision(), shapeId, body.title(), body.x(), body.y(), body.width(), body.height(),
@@ -106,7 +112,8 @@ public class ShapeController {
         log.info("更新图形节点：shapeId={} title={} pos=({},{}) size={}x{}", shapeId, saved.getTitle(),
                 saved.getX(), saved.getY(), saved.getWidth(), saved.getHeight());
         return Result.success(new BoardMutationResponse(result.revision(),
-                List.of(ShapeResponse.from(saved)), List.of(), List.of(), List.of()));
+                result.changedShapes().stream().map(ShapeResponse::from).toList(),
+                List.of(), List.of(), List.of()));
     }
 
     /**
@@ -178,8 +185,8 @@ public class ShapeController {
         }
     }
 
-    /** 用户编辑图形节点的请求体（标题/位置/尺寸/视觉属性 + 期望内容版本） */
-    public record ShapeUpdateRequest(String title, double x, double y, double width, double height,
+    /** 用户编辑图形节点的请求体（标题/位置/尺寸/视觉属性 + 期望内容版本）；尺寸可缺省表示沿用当前值 */
+    public record ShapeUpdateRequest(String title, double x, double y, Double width, Double height,
             Map<String, String> visual, Long expectedRevision) {
     }
 

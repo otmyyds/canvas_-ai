@@ -325,9 +325,12 @@ async function runSyncGraphVisuals(
   const visibleContextShapes = hidden.size > 0
     ? contextShapes.filter((node) => !hidden.has(node.id))
     : contextShapes;
-  const visibleContextEdges = hidden.size > 0
-    ? contextEdges.filter((edge) => !hidden.has(edge.fromShapeId) && !hidden.has(edge.toShapeId))
-    : contextEdges;
+  // 连线两端都必须有对应的可见节点：历史脏数据里的悬空连线会让绑定创建拿到不存在的端点
+  const visibleShapeIds = new Set(visibleContextShapes.map((node) => node.id));
+  const visibleContextEdges = contextEdges.filter((edge) => !hidden.has(edge.fromShapeId)
+    && !hidden.has(edge.toShapeId)
+    && visibleShapeIds.has(edge.fromShapeId)
+    && visibleShapeIds.has(edge.toShapeId));
   const forkIds = collectForkNodeIds(visibleContextShapes, visibleContextEdges, layoutStyle);
   const editingShapeId = editor.getEditingShapeId();
 
@@ -407,7 +410,6 @@ async function runSyncGraphVisuals(
   for (const node of visibleContextShapes) {
     shapeIdByNode.set(node.id, createShapeId(node.id));
   }
-  const nodeIds = renderableNodeIds;
   // 增量同步要连带更新与脏节点相连的连线几何；全量同步时 edges 本身就是完整列表
   const dirtyShapeIds = new Set(shapes.map((node) => node.id));
   const edgeById = new Map<string, BoardEdge>();
@@ -471,12 +473,12 @@ async function runSyncGraphVisuals(
   }
 
   for (const edge of processEdges) {
-    // 两端不在后端节点列表里的连线直接忽略
-    if (!nodeIds.has(edge.fromShapeId) || !nodeIds.has(edge.toShapeId)) {
+    // 两端不在后端节点列表里的连线直接忽略（悬空数据不能进入绑定阶段）
+    const fromId = shapeIdByNode.get(edge.fromShapeId);
+    const toId = shapeIdByNode.get(edge.toShapeId);
+    if (!fromId || !toId) {
       continue;
     }
-    const fromId = shapeIdByNode.get(edge.fromShapeId) as ShapeId;
-    const toId = shapeIdByNode.get(edge.toShapeId) as ShapeId;
     const edgeId = createShapeId(edge.id);
     const desiredType: EdgeType = forkIds.has(edge.fromShapeId) && forkIds.has(edge.toShapeId)
       ? "mindmap-edge"

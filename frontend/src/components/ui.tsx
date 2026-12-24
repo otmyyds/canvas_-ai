@@ -1,4 +1,5 @@
 import { clsx } from "clsx";
+import { twMerge } from "tailwind-merge";
 import type { ButtonHTMLAttributes, InputHTMLAttributes, LabelHTMLAttributes, TextareaHTMLAttributes } from "react";
 
 export function Label({ className, ...props }: LabelHTMLAttributes<HTMLLabelElement>) {
@@ -14,9 +15,11 @@ export function IconButton({ className, ...props }: ButtonHTMLAttributes<HTMLBut
   return (
     <button
       {...props}
-      className={clsx(
-        "inline-flex h-9 w-9 items-center justify-center rounded-lg border border-ink/10 bg-white text-ink shadow-sm transition hover:border-accent/40 hover:bg-accent/5 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/25 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50",
-        className
+      className={twMerge(
+        clsx(
+          "inline-flex h-9 w-9 items-center justify-center rounded-lg border border-ink/10 bg-white text-ink shadow-sm transition hover:border-accent/40 hover:bg-accent/5 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/25 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50",
+          className
+        )
       )}
     />
   );
