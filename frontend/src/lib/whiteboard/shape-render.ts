@@ -42,7 +42,7 @@ type ShapeId = ReturnType<typeof createShapeId>;
  * 逻辑图里按连通分量判定 fork 节点：分量内任一层级 > 0 的节点即视为思维导图，
  * 整分量使用无边框文字节点和贝塞尔连线。判定规则与后端 BoardActionApplier 保持一致。
  */
-function collectForkNodeIds(
+export function collectForkNodeIds(
   shapes: BoardShape[],
   edges: BoardEdge[],
   layoutStyle: BoardLayoutStyle

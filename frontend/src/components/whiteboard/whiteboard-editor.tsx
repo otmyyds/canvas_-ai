@@ -67,6 +67,7 @@ import {
   syncGraphVisuals,
   type GraphViewport
 } from "@/lib/whiteboard/shape-render";
+import { exportGraphImage } from "@/lib/whiteboard/export-graph-image";
 import {
   LogicSelectionForeground,
   clearResizePreviewEnd,
@@ -2756,17 +2757,96 @@ export function WhiteboardEditor({
         return;
       }
 
+      // 纯结构化导图（不含手绘自由元素/图片）：直接用全量节点/边数据拼原生 SVG，跳过全量水合与 foreignObject 样式内联
+      const structuredIds = structuredRecordIdsRef.current;
+      const allShapes = shapesRef.current;
+      const allEdges = edgesRef.current;
+      const hasFreeElements = scope === "all"
+        ? editor.getCurrentPageShapes().some((item) => !structuredIds.has(String(item.id)))
+        : selectedIds.some((id) => !structuredIds.has(String(id)));
+
+      if (!hasFreeElements) {
+        const selectedShapeRecordIds = new Set(selectedIds.map(String));
+        const selectedNodeIds = new Set<string>();
+        if (scope === "selection") {
+          for (const node of allShapes) {
+            if (selectedShapeRecordIds.has(`shape:${node.id}`)) {
+              selectedNodeIds.add(node.id);
+            }
+          }
+          // 若用户选中了结构连线本身，把连线两端节点也纳入导出范围
+          for (const edge of allEdges) {
+            if (selectedShapeRecordIds.has(`shape:${edge.id}`)) {
+              selectedNodeIds.add(edge.fromShapeId);
+              selectedNodeIds.add(edge.toShapeId);
+            }
+          }
+          if (selectedNodeIds.size === 0) {
+            setMessage("请选中要导出的节点");
+            return;
+          }
+        }
+
+        setExportBusy(true);
+        try {
+          // 先让出一帧让“导出中”提示渲染出来，再执行同步 SVG 拼接
+          await new Promise((resolve) => window.setTimeout(resolve, 16));
+          const result = await exportGraphImage({
+            shapes: allShapes,
+            edges: allEdges,
+            layoutStyle: layoutStyleRef.current,
+            scope,
+            selectedNodeIds,
+            background: !transparent,
+            format: format as "png" | "svg"
+          });
+          if (!result || result.nodeCount === 0) {
+            setMessage("没有可导出的结构化节点");
+            return;
+          }
+          downloadBlob(result.blob, `${boardTitle || "画布"}.${format}`);
+          setMessage(`画布已导出为 ${format.toUpperCase()}（${result.nodeCount} 个节点）`);
+          setExportOpen(false);
+        } catch (err) {
+          reportMutationError(err, `${format.toUpperCase()} 导出失败`);
+        } finally {
+          setExportBusy(false);
+        }
+        return;
+      }
+
+      // 含自由元素（手绘便签、图片等）的导出：沿用 tldraw toImage，但限制像素上限并补上选区内的结构连线
       setExportBusy(true);
       try {
         const renderImage = async () => {
-          const ids = scope === "selection" ? selectedIds : [...editor.getCurrentPageShapeIds()];
+          const ids: typeof selectedIds = scope === "selection" ? [...selectedIds] : [...editor.getCurrentPageShapeIds()];
+          if (scope === "selection") {
+            const idSet = new Set(ids.map(String));
+            const selectedRaw = new Set(
+              ids.filter((id) => !allEdges.some((edge) => `shape:${edge.id}` === String(id)))
+                .map((id) => String(id).replace(/^shape:/, ""))
+            );
+            for (const edge of allEdges) {
+              const eid = String(createShapeId(edge.id));
+              if (!idSet.has(eid) && selectedRaw.has(edge.fromShapeId) && selectedRaw.has(edge.toShapeId)) {
+                ids.push(createShapeId(edge.id));
+              }
+            }
+          }
           if (ids.length === 0) {
             setMessage("画布暂无元素可导出");
             return null;
           }
-          return editor.toImage(ids, { format, background: !transparent });
+          let maxDim = 1000;
+          for (const id of ids) {
+            const b = editor.getShapePageBounds(id);
+            if (b) {
+              maxDim = Math.max(maxDim, b.maxX - b.minX, b.maxY - b.minY);
+            }
+          }
+          const pixelRatio = Math.max(0.15, Math.min(2, 6000 / maxDim));
+          return editor.toImage(ids, { format, background: !transparent, pixelRatio });
         };
-        // 整张导出前临时水合全部结构化节点（视口裁剪外的节点不在 store 里），导出完成后恢复视口裁剪
         const result = scope === "selection"
           ? await renderImage()
           : await withFullCanvasHydrated(editor, renderImage);
