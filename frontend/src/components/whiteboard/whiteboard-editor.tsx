@@ -21,9 +21,12 @@ import {
   Hand,
   LayoutGrid,
   ListTree,
+  LocateFixed,
   Minus,
+  MoreHorizontal,
   MousePointer2,
   Network,
+  Plus,
   RefreshCw,
   Save,
   Shield,
@@ -58,6 +61,7 @@ import { ImportProjectDialog } from "@/components/board/import-project-dialog";
 import { takeImportedCamera, type ProjectFilePreview } from "@/lib/project-file";
 import { ElementInspector } from "@/components/whiteboard/element-inspector";
 import { MindmapCollapse } from "@/components/whiteboard/mindmap-collapse";
+import { CanvasNavigation, CanvasNavigationDataProvider, focusRootNode } from "@/components/whiteboard/canvas-navigation";
 import {
   deleteShapesForced,
   geoVisualFingerprint,
@@ -319,6 +323,7 @@ export function WhiteboardEditor({
   const fittedBoardRef = useRef<string | null>(null);
   const edgesRef = useRef(edges);
   const shapesRef = useRef(shapes);
+  const canvasNavData = useMemo(() => ({ shapes, edges }), [shapes, edges]);
   const canvasElementsRef = useRef(canvasElements);
   const canvasBindingsRef = useRef(canvasBindings);
   const assetsRef = useRef(assets);
@@ -2578,13 +2583,32 @@ export function WhiteboardEditor({
     setMessage("已刷新画布数据");
   }, [onRefresh]);
 
-  const [shapeOpen, setShapeOpen] = useState(false);
+  const [insertOpen, setInsertOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [hasCanvasSelection, setHasCanvasSelection] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [layoutBusy, setLayoutBusy] = useState(false);
   const [collapseBusy, setCollapseBusy] = useState(false);
+
+  // 点击工具栏外部时统一收起下拉菜单（避免旧版只能点其他按钮才能关掉菜单）
+  useEffect(() => {
+    if (!insertOpen && !moreOpen && !layoutOpen) {
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const root = toolbarRef.current;
+      if (root && event.target instanceof Node && !root.contains(event.target)) {
+        setInsertOpen(false);
+        setMoreOpen(false);
+        setLayoutOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [insertOpen, moreOpen, layoutOpen]);
 
   /** 折叠/展开节点：后端重排后直接合并增量，隐藏的后代由完整 context 同步流程移出 tldraw */
   const toggleCollapse = useCallback(
@@ -2957,34 +2981,10 @@ export function WhiteboardEditor({
           </div>
         ) : (
         <div
+          ref={toolbarRef}
           className="absolute left-4 top-4 z-20 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-1 rounded-xl border border-ink/10 bg-white/95 p-1.5 shadow-lg backdrop-blur"
           onClick={(event) => event.stopPropagation()}
         >
-          {/* 资料与图片 */}
-          {sourceUploadEnabled ? (
-            <ToolButton
-              active={sourceOpen}
-              onClick={() => {
-                setSourceOpen((value) => !value);
-                setShapeOpen(false);
-                setLayoutOpen(false);
-                setExportOpen(false);
-              }}
-              title="上传/管理资料"
-            >
-              <FolderOpen className="h-4 w-4" />
-              资料
-            </ToolButton>
-          ) : null}
-          {imageUploadEnabled ? (
-            <ToolButton onClick={() => fileInputRef.current?.click()} title="插入图片">
-              <FileImage className="h-4 w-4" />
-              图片
-            </ToolButton>
-          ) : null}
-
-          <span className="mx-0.5 h-6 w-px bg-ink/10" />
-
           {/* 选择 / 平移：二选一的分段按钮 */}
           <div className="flex items-center gap-0.5 rounded-lg bg-ink/[0.04] p-0.5">
             <ToolButton
@@ -3005,43 +3005,116 @@ export function WhiteboardEditor({
 
           <span className="mx-0.5 h-6 w-px bg-ink/10" />
 
-          {/* 插入元素 */}
-          <ToolButton onClick={addText}>
-            <Text className="h-4 w-4" />
-            文本
-          </ToolButton>
+          {/* 插入：文本、线条、箭头、图片、资料与图形收纳为一个下拉 */}
           <div className="relative">
             <ToolButton
-              active={shapeOpen}
+              active={insertOpen}
               onClick={() => {
-                setShapeOpen((value) => !value);
+                setInsertOpen((value) => !value);
+                setMoreOpen(false);
                 setLayoutOpen(false);
-                setExportOpen(false);
               }}
+              title="插入文本、线条、箭头、图片、资料或图形"
             >
-              <Square className="h-4 w-4" />
-              图形
+              <Plus className="h-4 w-4" />
+              插入
               <ChevronDown className="h-3 w-3 text-ink/35" />
             </ToolButton>
-            {shapeOpen ? (
-              <div className="menu-panel absolute left-0 top-full z-30 mt-1 grid w-44 grid-cols-2 gap-0.5 rounded-lg border border-ink/10 bg-white p-1 shadow-lg">
-                {SHAPE_TYPES.map((shape) => (
+            {insertOpen ? (
+              <div className="menu-panel absolute left-0 top-full z-30 mt-1 w-56 rounded-lg border border-ink/10 bg-white p-1.5 shadow-lg">
+                <div className="grid grid-cols-2 gap-0.5">
                   <button
-                    key={shape.value}
                     type="button"
                     onClick={() => {
-                      setShapeOpen(false);
-                      addShape(shape.value);
+                      setInsertOpen(false);
+                      addText();
                     }}
-                    className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] capitalize text-ink/80 transition hover:bg-accent/10 hover:text-accent"
+                    className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5"
                   >
-                    {shape.icon}
-                    <span>{shape.label}</span>
+                    <Text className="h-3.5 w-3.5 text-ink/50" />
+                    文本
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInsertOpen(false);
+                      addLine();
+                    }}
+                    className={`flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition hover:bg-accent/5 ${
+                      activeTool === "line" ? "bg-accent/10 font-medium text-accent" : "text-ink"
+                    }`}
+                  >
+                    <Minus className="h-3.5 w-3.5 text-ink/50" />
+                    线条
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInsertOpen(false);
+                      addArrow();
+                    }}
+                    className={`flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition hover:bg-accent/5 ${
+                      activeTool === "arrow" ? "bg-accent/10 font-medium text-accent" : "text-ink"
+                    }`}
+                  >
+                    <ArrowRight className="h-3.5 w-3.5 text-ink/50" />
+                    箭头
+                  </button>
+                  {imageUploadEnabled ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInsertOpen(false);
+                        fileInputRef.current?.click();
+                      }}
+                      className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5"
+                    >
+                      <FileImage className="h-3.5 w-3.5 text-ink/50" />
+                      图片
+                    </button>
+                  ) : null}
+                  {sourceUploadEnabled ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInsertOpen(false);
+                        setSourceOpen((value) => !value);
+                      }}
+                      className={`flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition hover:bg-accent/5 ${
+                        sourceOpen ? "bg-accent/10 font-medium text-accent" : "text-ink"
+                      }`}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 text-ink/50" />
+                      资料
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="my-1.5 h-px bg-ink/10" />
+                <div className="mb-1 px-1 text-[11px] text-ink/45">图形</div>
+                <div className="grid grid-cols-2 gap-0.5">
+                  {SHAPE_TYPES.map((shape) => (
+                    <button
+                      key={shape.value}
+                      type="button"
+                      onClick={() => {
+                        setInsertOpen(false);
+                        addShape(shape.value);
+                      }}
+                      className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] capitalize text-ink/80 transition hover:bg-accent/10 hover:text-accent"
+                    >
+                      {shape.icon}
+                      <span>{shape.label}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : null}
           </div>
+
+          <span className="mx-0.5 h-6 w-px bg-ink/10" />
+
+          {/* 节点增删 */}
           <ToolButton
             onClick={() => void addChildNode()}
             title="未选中时新建根节点，选中节点时在其下新建子节点"
@@ -3053,18 +3126,17 @@ export function WhiteboardEditor({
             <ListTree className="h-4 w-4" />
             兄弟节点
           </ToolButton>
-          <ToolButton active={activeTool === "line"} onClick={addLine}>
-            <Minus className="h-4 w-4" />
-            线条
-          </ToolButton>
-          <ToolButton active={activeTool === "arrow"} onClick={addArrow}>
-            <ArrowRight className="h-4 w-4" />
-            箭头
+          <ToolButton
+            className="w-8 px-0 !text-coral hover:!bg-coral/10 hover:!text-coral"
+            onClick={deleteSelected}
+            title="删除选中元素"
+          >
+            <Trash2 className="h-4 w-4" />
           </ToolButton>
 
           <span className="mx-0.5 h-6 w-px bg-ink/10" />
 
-          {/* 结构：整理与布局切换 */}
+          {/* 结构：整理、回中心与布局切换 */}
           <ToolButton
             onClick={() => void arrangeBoard()}
             disabled={taskRunning || layoutBusy}
@@ -3073,13 +3145,25 @@ export function WhiteboardEditor({
             <LayoutGrid className="h-4 w-4" />
             整理
           </ToolButton>
+          <ToolButton
+            onClick={() => {
+              const editor = editorRef.current;
+              if (editor) {
+                focusRootNode(editor, shapesRef.current, edgesRef.current);
+              }
+            }}
+            title="把视角定位到中心节点（当前选中树的根，否则最大树的根）"
+          >
+            <LocateFixed className="h-4 w-4" />
+            中心
+          </ToolButton>
           <div className="relative">
             <ToolButton
               active={layoutOpen}
               onClick={() => {
                 setLayoutOpen((value) => !value);
-                setShapeOpen(false);
-                setExportOpen(false);
+                setInsertOpen(false);
+                setMoreOpen(false);
               }}
               disabled={taskRunning || layoutBusy}
               title={taskRunning ? "任务执行中，暂不能切换布局" : "切换思维导图排布"}
@@ -3119,69 +3203,97 @@ export function WhiteboardEditor({
 
           <span className="mx-0.5 h-6 w-px bg-ink/10" />
 
-          {/* 画布操作 */}
-          <ToolButton onClick={() => void refresh()} title="重新拉取后端数据">
-            <RefreshCw className="h-4 w-4" />
-            刷新
-          </ToolButton>
-          <ToolButton className="w-8 px-0" onClick={() => void saveCanvasState(true)} title="立即保存">
-            <Save className="h-4 w-4" />
-          </ToolButton>
-          <ToolButton onClick={() => void updateCover(true)} title="生成并更新工作台封面">
-            <FileImage className="h-4 w-4" />
-            封面
-          </ToolButton>
-          <ToolButton
-            active={exportOpen}
-            onClick={() => {
-              const currentEditor = editorRef.current;
-              const payload = currentEditor ? collectCanvasPayload(currentEditor) : { elements: [] };
-              setExportImageCount(payload.elements.filter((element) => element.elementType === "image").length);
-              setExportOpen(true);
-              setImportOpen(false);
-              setShapeOpen(false);
-              setLayoutOpen(false);
-            }}
-            title="导出画布"
-          >
-            <Download className="h-4 w-4" />
-            导出
-          </ToolButton>
-          <ToolButton
-            active={importOpen}
-            disabled={taskRunning || importBusy}
-            onClick={() => {
-              setImportOpen(true);
-              setExportOpen(false);
-              setShapeOpen(false);
-              setLayoutOpen(false);
-            }}
-            title={taskRunning ? "AI 任务运行中，暂不能覆盖导入" : "导入项目并覆盖当前画布"}
-          >
-            <Upload className="h-4 w-4" />
-            导入
-          </ToolButton>
-
-          <span className="mx-0.5 h-6 w-px bg-ink/10" />
-
-          <ToolButton
-            className="!text-coral hover:!bg-coral/10 hover:!text-coral"
-            onClick={deleteSelected}
-            title="删除选中元素"
-          >
-            <Trash2 className="h-4 w-4" />
-            删除
-          </ToolButton>
-
-          <span className="mx-0.5 h-6 w-px bg-ink/10" />
+          {/* 更多：刷新、保存、封面、导出、导入 */}
+          <div className="relative">
+            <ToolButton
+              active={moreOpen || exportOpen || importOpen}
+              onClick={() => {
+                setMoreOpen((value) => !value);
+                setInsertOpen(false);
+                setLayoutOpen(false);
+              }}
+              title="更多画布操作（刷新、保存、封面、导出、导入）"
+            >
+              <MoreHorizontal className="h-4 w-4" />
+              更多
+              <ChevronDown className="h-3 w-3 text-ink/35" />
+            </ToolButton>
+            {moreOpen ? (
+              <div className="menu-panel absolute right-0 top-full z-30 mt-1 w-44 rounded-lg border border-ink/10 bg-white p-1 shadow-lg">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void refresh();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 text-ink/50" />
+                  刷新
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void saveCanvasState(true);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5"
+                >
+                  <Save className="h-3.5 w-3.5 text-ink/50" />
+                  立即保存
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void updateCover(true);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5"
+                >
+                  <FileImage className="h-3.5 w-3.5 text-ink/50" />
+                  更新封面
+                </button>
+                <div className="my-1 h-px bg-ink/10" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    const currentEditor = editorRef.current;
+                    const payload = currentEditor ? collectCanvasPayload(currentEditor) : { elements: [] };
+                    setExportImageCount(payload.elements.filter((element) => element.elementType === "image").length);
+                    setExportOpen(true);
+                    setImportOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5"
+                >
+                  <Download className="h-3.5 w-3.5 text-ink/50" />
+                  导出
+                </button>
+                <button
+                  type="button"
+                  disabled={taskRunning || importBusy}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setImportOpen(true);
+                    setExportOpen(false);
+                  }}
+                  title={taskRunning ? "AI 任务运行中，暂不能覆盖导入" : "导入项目并覆盖当前画布"}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-accent/5 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Upload className="h-3.5 w-3.5 text-ink/50" />
+                  导入
+                </button>
+              </div>
+            ) : null}
+          </div>
 
           <ToolButton
             className="w-8 px-0"
             onClick={() => {
               setToolbarHidden(true);
-              setShapeOpen(false);
+              setInsertOpen(false);
+              setMoreOpen(false);
               setLayoutOpen(false);
-              setExportOpen(false);
             }}
             title="隐藏工具栏"
           >
@@ -3231,16 +3343,18 @@ export function WhiteboardEditor({
         )}
 
         <div className="absolute inset-0">
-          <Tldraw
-            store={store}
-            onMount={onMount}
-            hideUi
-            autoFocus={false}
-            className="h-full w-full"
-            shapeUtils={whiteboardShapeUtils}
-            bindingUtils={whiteboardBindingUtils}
-            components={{ ContextMenu: CanvasOnlyContextMenu, SelectionForeground: LogicSelectionForeground }}
-          />
+          <CanvasNavigationDataProvider value={canvasNavData}>
+            <Tldraw
+              store={store}
+              onMount={onMount}
+              hideUi
+              autoFocus={false}
+              className="h-full w-full"
+              shapeUtils={whiteboardShapeUtils}
+              bindingUtils={whiteboardBindingUtils}
+              components={{ ContextMenu: CanvasOnlyContextMenu, SelectionForeground: LogicSelectionForeground, InFrontOfTheCanvas: CanvasNavigation }}
+            />
+          </CanvasNavigationDataProvider>
           {taskRunning || importBusy ? (
             <div
               className="absolute inset-0 z-10 cursor-wait bg-white/5"
