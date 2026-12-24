@@ -1,5 +1,6 @@
 package com.picturecreate.doccanvas.api;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -161,7 +162,9 @@ public class ShapeController {
             double width,
             double height,
             Map<String, String> visual,
-            boolean collapsed) {
+            boolean collapsed,
+            Instant createdAt,
+            boolean manualSize) {
 
         /** 仅用于解析库里存的视觉属性 JSON，字段都是字符串，不需要全局序列化配置 */
         private static final ObjectMapper VISUAL_MAPPER = new ObjectMapper();
@@ -169,7 +172,8 @@ public class ShapeController {
         public static ShapeResponse from(Shape shape) {
             return new ShapeResponse(shape.getId(), shape.getBoardId(), shape.getTitle(), shape.getShape(),
                     shape.getLevel(), shape.getX(), shape.getY(), shape.getWidth(), shape.getHeight(),
-                    readVisual(shape.getVisualJson()), shape.isCollapsed());
+                    readVisual(shape.getVisualJson()), shape.isCollapsed(), shape.getCreatedAt(),
+                    shape.isManualSize());
         }
 
         private static Map<String, String> readVisual(String visualJson) {

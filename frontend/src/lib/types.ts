@@ -81,6 +81,10 @@ export type BoardShape = {
   visual?: Record<string, string> | null;
   /** 是否折叠：折叠后其后代节点不参与布局与画布渲染 */
   collapsed?: boolean;
+  /** 创建时间：撤销恢复被删除节点时尽量保持原始顺序 */
+  createdAt?: string;
+  /** 逻辑图 fork 节点是否被用户手动调整过尺寸 */
+  manualSize?: boolean;
 };
 
 

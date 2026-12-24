@@ -18,7 +18,7 @@ spring:
       max-file-size: 20MB
       max-request-size: 25MB
   datasource:
-    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:doc_canvas}
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:doc_canvas}?reWriteBatchedInserts=true
     username: ${POSTGRES_USER:doc_canvas}
     password: ${POSTGRES_PASSWORD:doc_canvas}
   flyway:

@@ -411,6 +411,20 @@ export const api = {
     `/api/boards/${boardId}/structure/adopt`,
     { method: "POST", body: JSON.stringify(body) }
   ),
+  /** 撤销/重做结构编辑：按原 id 写入/删除节点与连线，返回统一增量供编辑器合并 */
+  patchStructure: (
+    boardId: string,
+    body: {
+      expectedRevision: number;
+      upsertShapes: BoardShape[];
+      removeShapeIds: string[];
+      upsertEdges: BoardEdge[];
+      removeEdgeIds: string[];
+    }
+  ) => request<BoardMutationResponse>(`/api/boards/${boardId}/structure/patch`, {
+    method: "POST",
+    body: JSON.stringify(body)
+  }),
 
   // ===== AI 任务 =====
   listTasks: (boardId: string) => request<AiTask[]>(`/api/boards/${boardId}/ai-tasks`),
