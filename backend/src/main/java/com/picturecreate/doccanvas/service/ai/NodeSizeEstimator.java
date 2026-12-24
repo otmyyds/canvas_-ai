@@ -36,7 +36,7 @@ public final class NodeSizeEstimator {
     private static final double FORK_MIN_W = 40;
     private static final double FORK_MIN_H = 30;
     /** 自动估算 fork 节点时的宽度上限（仅用于新建/改标题的自动尺寸，手动拉宽上限随文字增长） */
-    private static final double FORK_MAX_W = 360;
+    private static final double FORK_MAX_W = 300;
     /** 浏览器排版会把字形宽度取整到亚像素，估算留 0.5px 余量，保证不小于实际渲染宽度 */
     private static final double WIDTH_TOLERANCE = 0.5;
 

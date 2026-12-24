@@ -164,9 +164,23 @@ public class BoardProjectService {
             usedAssetIds.add(assetId);
         }
 
+        Map<UUID, String> idAlias = new LinkedHashMap<>();
+        long nextSeq = 0L;
+        for (Shape shape : shapes) {
+            idAlias.put(shape.getId(), Long.toString(++nextSeq));
+        }
+        for (BoardEdge edge : edges) {
+            idAlias.put(edge.getId(), Long.toString(++nextSeq));
+        }
+        Map<UUID, String> assetAlias = new LinkedHashMap<>();
+        for (UUID assetId : usedAssetIds) {
+            assetAlias.put(assetId, Long.toString(++nextSeq));
+        }
+
         List<ProjectAsset> projectAssets = new ArrayList<>();
         List<ObjectNode> assetRecords = new ArrayList<>();
         for (UUID assetId : usedAssetIds) {
+            String alias = assetAlias.get(assetId);
             Asset asset = assetById.get(assetId);
             StoredObjectContent content;
             try {
@@ -177,15 +191,15 @@ public class BoardProjectService {
             Integer width = asset.getWidth();
             Integer height = asset.getHeight();
             String data = Base64.getEncoder().encodeToString(content.bytes());
-            projectAssets.add(new ProjectAsset(assetId, asset.getMimeType(), width, height, data));
+            projectAssets.add(new ProjectAsset(alias, asset.getMimeType(), width, height, data));
             ObjectNode assetRecord = objectMapper.createObjectNode();
             assetRecord.put("typeName", "asset");
-            assetRecord.put("id", "asset:" + assetId);
+            assetRecord.put("id", "asset:" + alias);
             assetRecord.put("type", "image");
             assetRecord.put("version", 1);
             ObjectNode assetProps = objectMapper.createObjectNode();
-            assetProps.put("name", assetId.toString());
-            assetProps.put("src", "asset://" + assetId);
+            assetProps.put("name", alias);
+            assetProps.put("src", "asset://" + alias);
             assetProps.put("w", width == null ? 512 : width);
             assetProps.put("h", height == null ? 512 : height);
             assetProps.put("mimeType", asset.getMimeType());
@@ -203,8 +217,8 @@ public class BoardProjectService {
                 UUID assetId = element.getAssetId() != null ? element.getAssetId()
                         : parsed.imageAssetByElement().get(element.getElementId());
                 ObjectNode props = ensureObject(copy, "props");
-                props.put("assetId", "asset:" + assetId);
-                props.put("url", "asset://" + assetId);
+                props.put("assetId", "asset:" + assetAlias.get(assetId));
+                props.put("url", "asset://" + assetAlias.get(assetId));
             }
             canvasRecords.add(copy);
         }
@@ -215,27 +229,113 @@ public class BoardProjectService {
             }
         }
         canvasRecords.addAll(assetRecords);
+        remapExportShapeReferences(canvasRecords, idAlias);
 
         List<ProjectShape> projectShapes = new ArrayList<>();
         for (Shape shape : shapes) {
-            projectShapes.add(new ProjectShape(shape.getId(), shape.getTitle(), shape.getShape(), shape.getLevel(),
+            projectShapes.add(new ProjectShape(idAlias.get(shape.getId()), shape.getTitle(), shape.getShape(), shape.getLevel(),
                     shape.getX(), shape.getY(), shape.getWidth(), shape.getHeight(), readVisual(shape.getVisualJson()),
                     shape.isCollapsed(), shape.isManualSize()));
         }
         List<ProjectEdge> projectEdges = new ArrayList<>();
         for (BoardEdge edge : edges) {
-            projectEdges.add(new ProjectEdge(edge.getId(), edge.getFromShapeId(), edge.getToShapeId(), edge.getLabel(),
+            projectEdges.add(new ProjectEdge(idAlias.get(edge.getId()), idAlias.get(edge.getFromShapeId()), idAlias.get(edge.getToShapeId()), edge.getLabel(),
                     edge.getStyle(), edge.getColor(), edge.getWeight(), edge.getSortOrder(), edge.getSide()));
         }
         Map<String, Object> schema = new LinkedHashMap<>();
         ProjectBoard projectBoard = new ProjectBoard(board.getTitle(), board.getLayoutStyle().name(),
-                board.getRadialLayoutJson(), camera);
+                remapExportRadialLayout(board.getRadialLayoutJson(), idAlias), camera);
         log.info("项目文件导出：boardId={} revision={} shapes={} edges={} elements={} bindings={} images={}",
                 boardId, board.getRevision(), shapes.size(), edges.size(), elements.size(), bindings.size(),
                 imageCount);
-        return new ProjectFile(ProjectDtos.FORMAT, ProjectDtos.VERSION, appVersion, boardId, board.getRevision(),
+        return new ProjectFile(ProjectDtos.FORMAT, ProjectDtos.VERSION, appVersion, "0", board.getRevision(),
                 Instant.now(), projectBoard, new ProjectGraph(projectShapes, projectEdges),
                 new ProjectCanvas(1, schema, canvasRecords), projectAssets);
+    }
+
+    /**
+     * 自由元素 id 改为 shape:f1..、绑定 id 改为 binding:b1..；
+     * 同时把 parentId、fromId、toId 中对自由元素或结构化节点/连线的引用一并映射，确保文件内不暴露任何真实 UUID。
+     */
+    private void remapExportShapeReferences(List<JsonNode> records, Map<UUID, String> idAlias) {
+        Map<String, String> recordAlias = new LinkedHashMap<>();
+        int freeSeq = 0;
+        int bindingSeq = 0;
+        for (JsonNode record : records) {
+            String typeName = record.path("typeName").asText("shape");
+            String id = record.path("id").asText("");
+            if (id.isBlank()) {
+                continue;
+            }
+            if ("binding".equals(typeName)) {
+                recordAlias.put(id, "binding:b" + (++bindingSeq));
+            } else if ("shape".equals(typeName)) {
+                recordAlias.put(id, "shape:f" + (++freeSeq));
+            }
+        }
+
+        for (JsonNode record : records) {
+            if (!(record instanceof ObjectNode obj)) {
+                continue;
+            }
+            String oldId = obj.path("id").asText("");
+            String mappedId = recordAlias.get(oldId);
+            if (mappedId != null) {
+                obj.put("id", mappedId);
+            }
+            for (String field : List.of("parentId", "fromId", "toId")) {
+                JsonNode value = obj.get(field);
+                if (value == null || !value.isTextual()) {
+                    continue;
+                }
+                String text = value.asText();
+                String mappedRef = recordAlias.get(text);
+                if (mappedRef != null) {
+                    obj.put(field, mappedRef);
+                } else if (text.startsWith("shape:")) {
+                    try {
+                        UUID oldUuid = UUID.fromString(text.substring("shape:".length()));
+                        String alias = idAlias.get(oldUuid);
+                        if (alias != null) {
+                            obj.put(field, "shape:" + alias);
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                        // 非 UUID 引用保持原样
+                    }
+                }
+            }
+        }
+    }
+
+    /** 将树形图位置记忆 JSON 中的节点 id 替换为序号，避免导出真实节点 UUID */
+    private String remapExportRadialLayout(String oldJson, Map<UUID, String> idAlias) {
+        if (oldJson == null || oldJson.isBlank()) {
+            return oldJson;
+        }
+        try {
+            JsonNode root = objectMapper.readTree(oldJson);
+            JsonNode nodes = root == null ? null : root.get("nodes");
+            if (nodes != null && nodes.isArray()) {
+                for (JsonNode node : nodes) {
+                    if (node instanceof ObjectNode obj) {
+                        String idText = obj.path("id").asText("");
+                        try {
+                            String alias = idAlias.get(UUID.fromString(idText));
+                            if (alias != null) {
+                                obj.put("id", alias);
+                            }
+                        } catch (IllegalArgumentException ignored) {
+                            // 非 UUID 节点 id 保持原样
+                        }
+                    }
+                }
+                return objectMapper.writeValueAsString(root);
+            }
+            return objectMapper.writeValueAsString(root);
+        } catch (Exception exception) {
+            log.warn("导出时替换 radialLayout 节点序号失败，已省略记忆布局: {}", exception.getMessage());
+            return null;
+        }
     }
 
     /** 导入为新画布：生成新 board，不覆盖任何已有内容 */
@@ -458,10 +558,10 @@ public class BoardProjectService {
         List<ProjectShape> rawShapes = file.graph().shapes();
         require(rawShapes != null, "graph.shapes 必须是数组");
         require(rawShapes.size() <= MAX_GRAPH_SHAPES, "节点数量超过上限 " + MAX_GRAPH_SHAPES);
-        Set<UUID> shapeIds = new HashSet<>();
+        Set<String> shapeIds = new HashSet<>();
         for (ProjectShape shape : rawShapes) {
             require(shape != null, "graph.shapes 中存在空节点");
-            require(shape.id() != null, "节点缺少 id");
+            require(shape.id() != null && !shape.id().isBlank(), "节点缺少 id");
             require(shapeIds.add(shape.id()), "节点 id 重复：" + shape.id());
             require(shape.title() != null && shape.title().length() <= 2000, "节点标题为空或过长");
             require(shape.shape() != null && !shape.shape().isBlank() && shape.shape().length() <= 64,
@@ -482,10 +582,10 @@ public class BoardProjectService {
         List<ProjectEdge> rawEdges = file.graph().edges();
         require(rawEdges != null, "graph.edges 必须是数组");
         require(rawEdges.size() <= MAX_GRAPH_EDGES, "连线数量超过上限 " + MAX_GRAPH_EDGES);
-        Set<UUID> edgeIds = new HashSet<>();
+        Set<String> edgeIds = new HashSet<>();
         for (ProjectEdge edge : rawEdges) {
             require(edge != null, "graph.edges 中存在空连线");
-            require(edge.id() != null, "连线缺少 id");
+            require(edge.id() != null && !edge.id().isBlank(), "连线缺少 id");
             require(edgeIds.add(edge.id()), "连线 id 重复：" + edge.id());
             require(edge.fromShapeId() != null && shapeIds.contains(edge.fromShapeId()), "连线起点节点不存在");
             require(edge.toShapeId() != null && shapeIds.contains(edge.toShapeId()), "连线终点节点不存在");
@@ -500,11 +600,11 @@ public class BoardProjectService {
             }
         }
 
-        Map<UUID, ProjectAsset> assetMeta = new LinkedHashMap<>();
+        Map<String, ProjectAsset> assetMeta = new LinkedHashMap<>();
         long maxBase64Length = ((projectMaxImageBytes + 2) / 3) * 4 + 16;
         for (ProjectAsset asset : file.assets()) {
             require(asset != null, "assets 中存在空资产");
-            require(asset.id() != null, "图片资产缺少 id");
+            require(asset.id() != null && !asset.id().isBlank(), "图片资产缺少 id");
             require(!assetMeta.containsKey(asset.id()), "图片资产 id 重复：" + asset.id());
             String mime = asset.mimeType() == null ? "" : asset.mimeType().toLowerCase(Locale.ROOT);
             require("image/png".equals(mime) || "image/jpeg".equals(mime) || "image/jpg".equals(mime),
@@ -537,7 +637,7 @@ public class BoardProjectService {
         Set<String> freeShapeIds = new LinkedHashSet<>();
         List<JsonNode> bindingRecords = new ArrayList<>();
         List<String> parentRefs = new ArrayList<>();
-        Set<UUID> usedAssetIds = new LinkedHashSet<>();
+        Set<String> usedAssetIds = new LinkedHashSet<>();
         int imageCount = 0;
         for (JsonNode record : records) {
             require(record != null && record.isObject(), "canvas.records 中存在非对象记录");
@@ -550,8 +650,8 @@ public class BoardProjectService {
             require(recordIds.add(id), "画布记录 id 重复：" + id);
             if ("asset".equals(typeName)) {
                 require(id.startsWith("asset:"), "资产记录 id 格式不正确：" + id);
-                UUID assetId = parseUuid(id.substring("asset:".length()), "资产记录 id 格式不正确：" + id);
-                require(assetMeta.containsKey(assetId), "资产记录引用了不存在的图片资产：" + id);
+                String assetId = id.substring("asset:".length());
+                require(!assetId.isBlank() && assetMeta.containsKey(assetId), "资产记录引用了不存在的图片资产：" + id);
                 continue;
             }
             if ("shape".equals(typeName)) {
@@ -574,8 +674,8 @@ public class BoardProjectService {
                     imageCount++;
                     String assetRef = props.path("assetId").asText("");
                     require(assetRef.startsWith("asset:"), "图片元素缺少资产引用：" + id);
-                    UUID assetId = parseUuid(assetRef.substring("asset:".length()), "图片元素资产引用格式不正确：" + id);
-                    require(assetMeta.containsKey(assetId), "图片元素引用了不存在的图片资产：" + id);
+                    String assetId = assetRef.substring("asset:".length());
+                    require(!assetId.isBlank() && assetMeta.containsKey(assetId), "图片元素引用了不存在的图片资产：" + id);
                     usedAssetIds.add(assetId);
                 }
                 continue;
@@ -597,7 +697,7 @@ public class BoardProjectService {
             throw new IllegalArgumentException("项目包含 " + imageCount + " 个图片元素，超过项目 JSON 导入上限 "
                     + projectMaxImages + " 个，图片数量超限，无法导入");
         }
-        for (UUID assetId : assetMeta.keySet()) {
+        for (String assetId : assetMeta.keySet()) {
             if (!usedAssetIds.contains(assetId)) {
                 throw new IllegalArgumentException("项目文件包含未被画布使用的图片资产：" + assetId);
             }
@@ -618,7 +718,7 @@ public class BoardProjectService {
             }
         }
 
-        Map<UUID, DecodedImage> decodedAssets = new LinkedHashMap<>();
+        Map<String, DecodedImage> decodedAssets = new LinkedHashMap<>();
         for (ProjectAsset asset : file.assets()) {
             decodedAssets.put(asset.id(), decodeImage(asset));
         }
@@ -671,7 +771,7 @@ public class BoardProjectService {
         UUID boardId = board.getId();
         List<String> uploadedKeys = new ArrayList<>();
         List<Asset> assetEntities = new ArrayList<>();
-        Map<UUID, UUID> assetIdMap = new LinkedHashMap<>();
+        Map<String, UUID> assetIdMap = new LinkedHashMap<>();
         try {
             for (DecodedImage image : project.assets().values()) {
                 String key = "images/%s/%s/%s.png".formatted(user.id(), boardId, UUID.randomUUID());
@@ -694,14 +794,14 @@ public class BoardProjectService {
         if (!assetEntities.isEmpty()) {
             assetRepository.saveAll(assetEntities);
             int index = 0;
-            for (UUID oldId : project.assets().keySet()) {
+            for (String oldId : project.assets().keySet()) {
                 assetIdMap.put(oldId, assetEntities.get(index++).getId());
             }
         }
 
         List<ProjectShape> rawShapes = project.file().graph().shapes();
         List<Shape> shapeEntities = new ArrayList<>();
-        List<UUID> oldShapeIds = new ArrayList<>();
+        List<String> oldShapeIds = new ArrayList<>();
         for (ProjectShape item : rawShapes) {
             Shape shape = new Shape(boardId, item.title(), item.shape(), item.level(), item.x(), item.y(),
                     item.width(), item.height());
@@ -717,7 +817,7 @@ public class BoardProjectService {
             shapeEntities.add(shape);
             oldShapeIds.add(item.id());
         }
-        Map<UUID, UUID> shapeIdMap = new LinkedHashMap<>();
+        Map<String, UUID> shapeIdMap = new LinkedHashMap<>();
         if (!shapeEntities.isEmpty()) {
             shapeRepository.saveAll(shapeEntities);
             for (int i = 0; i < oldShapeIds.size(); i++) {
@@ -727,7 +827,7 @@ public class BoardProjectService {
 
         List<ProjectEdge> rawEdges = project.file().graph().edges();
         List<BoardEdge> edgeEntities = new ArrayList<>();
-        List<UUID> oldEdgeIds = new ArrayList<>();
+        List<String> oldEdgeIds = new ArrayList<>();
         for (ProjectEdge item : rawEdges) {
             UUID fromId = shapeIdMap.get(item.fromShapeId());
             UUID toId = shapeIdMap.get(item.toShapeId());
@@ -738,7 +838,7 @@ public class BoardProjectService {
             edgeEntities.add(edge);
             oldEdgeIds.add(item.id());
         }
-        Map<UUID, UUID> edgeIdMap = new LinkedHashMap<>();
+        Map<String, UUID> edgeIdMap = new LinkedHashMap<>();
         if (!edgeEntities.isEmpty()) {
             edgeRepository.saveAll(edgeEntities);
             for (int i = 0; i < oldEdgeIds.size(); i++) {
@@ -752,10 +852,10 @@ public class BoardProjectService {
 
     private void writeCanvasRecords(UUID boardId, ValidatedProject project, ContentMaps maps) {
         Map<String, String> tldrawShapeIdMap = new LinkedHashMap<>();
-        for (Map.Entry<UUID, UUID> entry : maps.shapeIdMap().entrySet()) {
+        for (Map.Entry<String, UUID> entry : maps.shapeIdMap().entrySet()) {
             tldrawShapeIdMap.put("shape:" + entry.getKey(), "shape:" + entry.getValue());
         }
-        for (Map.Entry<UUID, UUID> entry : maps.edgeIdMap().entrySet()) {
+        for (Map.Entry<String, UUID> entry : maps.edgeIdMap().entrySet()) {
             tldrawShapeIdMap.put("shape:" + entry.getKey(), "shape:" + entry.getValue());
         }
         Map<String, String> freeShapeIdMap = new LinkedHashMap<>();
@@ -791,8 +891,7 @@ public class BoardProjectService {
             if ("image".equals(type)) {
                 ObjectNode props = ensureObject(copy, "props");
                 String oldAssetRef = props.path("assetId").asText();
-                UUID oldAssetId = parseUuid(oldAssetRef.substring("asset:".length()),
-                        "图片元素资产引用格式不正确：" + oldId);
+                String oldAssetId = oldAssetRef.substring("asset:".length());
                 newAssetId = maps.assetIdMap().get(oldAssetId);
                 require(newAssetId != null, "图片资产映射失败：" + oldAssetId);
                 props.put("assetId", "asset:" + newAssetId);
@@ -861,7 +960,7 @@ public class BoardProjectService {
             List<String> nodeIds = new ArrayList<>();
             ArrayNode remappedNodes = objectMapper.createArrayNode();
             for (JsonNode node : nodes) {
-                UUID oldId = parseUuid(node.path("id").asText(""), "树形图排列记忆节点 id 不正确");
+                String oldId = node.path("id").asText("");
                 UUID newId = maps.shapeIdMap().get(oldId);
                 if (newId == null) {
                     return null;
@@ -985,16 +1084,16 @@ public class BoardProjectService {
             BoardLayoutStyle layoutStyle,
             String title,
             ProjectCamera camera,
-            Map<UUID, ProjectAsset> assetMeta,
-            Map<UUID, DecodedImage> assets,
+            Map<String, ProjectAsset> assetMeta,
+            Map<String, DecodedImage> assets,
             List<JsonNode> records,
             List<JsonNode> bindingRecords,
             Set<String> freeShapeIds) {
     }
 
-    private record DecodedImage(UUID id, int width, int height, byte[] png) {
+    private record DecodedImage(String id, int width, int height, byte[] png) {
     }
 
-    private record ContentMaps(Map<UUID, UUID> shapeIdMap, Map<UUID, UUID> edgeIdMap, Map<UUID, UUID> assetIdMap) {
+    private record ContentMaps(Map<String, UUID> shapeIdMap, Map<String, UUID> edgeIdMap, Map<String, UUID> assetIdMap) {
     }
 }

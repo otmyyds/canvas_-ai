@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 
 /**
@@ -23,9 +24,10 @@ public final class ProjectDtos {
     public record ProjectCamera(Double x, Double y, Double z) {
     }
 
-    /** 结构化节点：保留 level/collapsed/visual/manualSize 等后端语义 */
+    /** 结构化节点：id 为导出文件内序号，不暴露数据库真实主键；null 字段不写出 */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record ProjectShape(
-            UUID id,
+            String id,
             String title,
             String shape,
             Integer level,
@@ -38,11 +40,12 @@ public final class ProjectDtos {
             Boolean manualSize) {
     }
 
-    /** 结构化连线：保留 sortOrder/side 等排序和逻辑图语义 */
+    /** 结构化连线：id 与端点 id 均为导出文件内序号；label/style/color/side 为 null 时不写出 */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record ProjectEdge(
-            UUID id,
-            UUID fromShapeId,
-            UUID toShapeId,
+            String id,
+            String fromShapeId,
+            String toShapeId,
             String label,
             String style,
             String color,
@@ -59,8 +62,8 @@ public final class ProjectDtos {
             List<JsonNode> records) {
     }
 
-    /** 图片资产：二进制以 base64 内嵌，只包含当前画布实际使用的图片 */
-    public record ProjectAsset(UUID id, String mimeType, Integer width, Integer height, String data) {
+    /** 图片资产：id 为导出文件内序号，二进制以 base64 内嵌，只包含当前画布实际使用的图片 */
+    public record ProjectAsset(String id, String mimeType, Integer width, Integer height, String data) {
     }
 
     public record ProjectBoard(String title, String layoutStyle, String radialLayoutJson, ProjectCamera camera) {
@@ -70,7 +73,7 @@ public final class ProjectDtos {
             String format,
             Integer version,
             String appVersion,
-            UUID sourceBoardId,
+            String sourceBoardId,
             Long sourceRevision,
             Instant exportedAt,
             ProjectBoard board,

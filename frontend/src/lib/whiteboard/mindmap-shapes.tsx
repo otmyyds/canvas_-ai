@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { T } from "@tldraw/validate";
 import { Vec, resizeBox } from "@tldraw/editor";
 import type { TLResizeInfo } from "@tldraw/editor";
@@ -66,6 +66,8 @@ const FORK_PADDING = 8;
 const FORK_MAX_PADDING = 16;
 /** 手动收缩时允许拖到的最小宽度，文字按新宽度自动折行 */
 const FORK_MIN_WIDTH = 40;
+/** 输入文字时的默认编辑宽度：文字在固定宽度内折行不抖动；退出编辑后短文本再收回贴近文字宽（不限制手动拖宽） */
+const FORK_AUTO_MAX_WIDTH = 300;
 const FORK_MIN_HEIGHT = 30;
 /** 连线固定颜色（Freeplane 默认边色） */
 const EDGE_COLOR = "#808080";
@@ -102,6 +104,90 @@ export type MindmapEdgeShape = TLBaseShape<
 /** 连线绑定：terminal 区分起止两端 */
 export type MindmapEdgeBinding = TLBaseBinding<"mindmap-edge", { terminal: "start" | "end" }>;
 
+/** 用户在本次会话中手动左右拖过宽度的节点：打字时保持用户拖好的宽度，不自动改宽 */
+const manualWidthShapeIds = new WeakMap<TldrawEditor, Set<string>>();
+
+function markManualWidthShape(editor: TldrawEditor, shapeId: string) {
+  let set = manualWidthShapeIds.get(editor);
+  if (!set) {
+    set = new Set();
+    manualWidthShapeIds.set(editor, set);
+  }
+  set.add(String(shapeId));
+}
+
+function hasManualWidthShape(editor: TldrawEditor, shapeId: string): boolean {
+  return manualWidthShapeIds.get(editor)?.has(String(shapeId)) ?? false;
+}
+
+function forkHeightForWidth(editor: TldrawEditor, shape: MindmapNodeShape, width: number): number {
+  const measured = measureForkText(editor, shape, width);
+  return Math.max(FORK_MIN_HEIGHT, Math.ceil(measured.h) + FORK_PADDING * 2);
+}
+
+/**
+ * 节点的生长方向：父在左则向右生长（1），父在右（左分支）则向左生长（-1）。
+ * 根节点默认向右生长（左边缘锚定）。
+ */
+function growthDirection(editor: TldrawEditor, shapeId: TLShapeId): 1 | -1 {
+  const nodeBounds = editor.getShapePageBounds(shapeId);
+  if (!nodeBounds) {
+    return 1;
+  }
+  const endBinding = editor
+    .getBindingsToShape<MindmapEdgeBinding>(shapeId, "mindmap-edge")
+    .find((binding) => binding.props.terminal === "end");
+  if (!endBinding) {
+    return 1;
+  }
+  const edgeBindingsList = editor.getBindingsFromShape<MindmapEdgeBinding>(endBinding.fromId, "mindmap-edge");
+  const startBinding = edgeBindingsList.find((binding) => binding.props.terminal === "start");
+  if (!startBinding) {
+    return 1;
+  }
+  const parentBounds = editor.getShapePageBounds(startBinding.toId);
+  if (!parentBounds) {
+    return 1;
+  }
+  return nodeBounds.center.x >= parentBounds.center.x ? 1 : -1;
+}
+
+/**
+ * 打字改宽时把对应方向的后代子树按宽度变化量同步平移，保持父子间距恒定，避免节点延伸压住父/子导致连线交叉。
+ * 复用 resizePreviews 标记，让 collectUserEdits 跳过这些后代预览坐标、不落库；退出编辑时统一清理并刷新基线。
+ */
+function syncTypingWidthDescendants(editor: TldrawEditor, nodeId: TLShapeId, dx: number) {
+  if (Math.abs(dx) < 0.01) {
+    return;
+  }
+  const handle = dx > 0 ? "right" : "left";
+  // 只用于让 collectUserEdits 识别“这是预览移动，不要回写后代”
+  resizePreviews.set(editor, {
+    shapeId: nodeId,
+    handle,
+    descendants: new Map(),
+    appliedDx: 0
+  });
+  const dir: 1 | -1 = dx > 0 ? 1 : -1;
+  let descendants = collectDirectionalDescendantPositions(editor, nodeId, dir);
+  if (descendants.size > RESIZE_PREVIEW_MAX_NODES) {
+    descendants = collectDirectionalChildPositions(editor, nodeId, dir);
+  }
+  if (descendants.size === 0) {
+    return;
+  }
+  editor.run(() => {
+    editor.updateShapes(
+      [...descendants].map(([id, position]) => ({
+        id,
+        type: "mindmap-node" as const,
+        x: position.x + dx,
+        y: position.y
+      }))
+    );
+  }, { history: "ignore" });
+}
+
 /**
  * fork 节点文字渲染：用独立函数组件承载 hooks。
  * ShapeUtil.component 是普通方法，直接写 hooks 会被 eslint 规则误判，也不利于 hook 顺序稳定。
@@ -113,8 +199,22 @@ function MindmapNodeLabel({ editor, shape }: { editor: TldrawEditor; shape: Mind
     () => editor.getOnlySelectedShapeId() === shape.id,
     [editor, shape.id]
   );
+  const isEditing = useValue(
+    "mindmap-node-editing",
+    () => editor.getEditingShapeId() === shape.id,
+    [editor, shape.id]
+  );
+
+  // 退出编辑时结束打字改宽预览：触发基线重建，后续由后端重排 delta 对齐标准列位置
+  useEffect(() => {
+    if (!isEditing && isResizePreviewActive(editor)) {
+      finishResizePreview(editor);
+    }
+  }, [editor, isEditing]);
+
   return (
     // 折行后各行左对齐：短行居中会和上一行错开，左对齐才能贴着上一行继续排
+    // 编辑态显式传 textWidth/textHeight：tldraw 编辑时会隐藏静态预览层，不传的话 fit-content 容器会塌缩成很窄的输入框
     <RichTextLabel
       shapeId={shape.id}
       type={shape.type}
@@ -128,6 +228,8 @@ function MindmapNodeLabel({ editor, shape }: { editor: TldrawEditor; shape: Mind
       isSelected={isSelected}
       labelColor={theme.black.solid}
       wrap
+      textWidth={isEditing ? Math.max(1, shape.props.w - FORK_PADDING * 2) : undefined}
+      textHeight={isEditing ? Math.max(1, shape.props.h - FORK_PADDING * 2) : undefined}
     />
   );
 }
@@ -664,6 +766,9 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
   }
 
   onResize(shape: MindmapNodeShape, info: TLResizeInfo<MindmapNodeShape>): TLShapePartial<MindmapNodeShape> {
+    if (info.handle === "left" || info.handle === "right") {
+      markManualWidthShape(this.editor, shape.id);
+    }
     const desiredW = shape.props.w * info.scaleX;
     const desiredH = shape.props.h * info.scaleY;
     const baseConstraints = forkNodeConstraints(this.editor, shape, shape.props.w);
@@ -789,11 +894,34 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
     if (next.rotation !== 0) {
       return { ...next, rotation: 0 };
     }
-    if (prev.props.richText === next.props.richText
-      && prev.props.w === next.props.w
-      && prev.props.h === next.props.h) {
-      return;
+    const textChanged = prev.props.richText !== next.props.richText;
+    // 编辑态打字：宽度随文字贴合逐渐增长到 300 封顶（手动拖过宽度的保持用户宽度），高度按折行调整；
+    // 生长时锚定靠近父节点的一侧边缘，远离父的一侧外扩，配合 onAfterUpdate 平移子树保证父子间距不变、连线不乱
+    if (textChanged && this.editor.getEditingShapeId() === next.id) {
+      let width: number;
+      if (hasManualWidthShape(this.editor, next.id)) {
+        width = Math.max(FORK_MIN_WIDTH, next.props.w);
+      } else {
+        const naturalWidth = measureForkText(this.editor, next, next.props.w, 100_000).w + FORK_MAX_PADDING * 2;
+        width = Math.min(FORK_AUTO_MAX_WIDTH, Math.max(FORK_MIN_WIDTH, naturalWidth));
+      }
+      const height = forkHeightForWidth(this.editor, next, width);
+      if (Math.abs(width - next.props.w) <= 0.01 && Math.abs(height - next.props.h) <= 0.01) {
+        return;
+      }
+      const dir = growthDirection(this.editor, next.id);
+      const dw = width - prev.props.w;
+      const xShift = dir < 0 ? -dw : 0;
+      const centerAdjust = new Vec(0, (next.props.h - height) / 2).rot(next.rotation);
+      return {
+        ...next,
+        x: next.x + xShift + centerAdjust.x,
+        y: next.y + centerAdjust.y,
+        props: { ...next.props, w: width, h: height }
+      };
     }
+
+    // 非打字（拖边框或非编辑态同步）：沿用原有贴合文字约束夹紧
     const constraints = forkNodeConstraints(this.editor, next, next.props.w);
     const width = Math.min(constraints.maxWidth, Math.max(constraints.minWidth, next.props.w));
     const height = Math.min(constraints.maxHeight, Math.max(constraints.minHeight, next.props.h));
@@ -807,6 +935,19 @@ export class MindmapNodeShapeUtil extends BaseBoxShapeUtil<MindmapNodeShape> {
         props: { ...next.props, w: width, h: height }
       };
     }
+  }
+
+  onAfterUpdate(prev: MindmapNodeShape, next: MindmapNodeShape): void {
+    if (Math.abs(next.props.w - prev.props.w) < 0.01) {
+      return;
+    }
+    // 仅处理打字过程中宽度贴合变化带来的子树预览平移；手动拖边框已由 syncResizePreview 处理
+    if (this.editor.getEditingShapeId() !== next.id) {
+      return;
+    }
+    const dir = growthDirection(this.editor, next.id);
+    const dx = dir * (next.props.w - prev.props.w);
+    syncTypingWidthDescendants(this.editor, next.id, dx);
   }
 
   component(shape: MindmapNodeShape) {
