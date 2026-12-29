@@ -1,223 +1,229 @@
 # Doc Canvas
 
-**单人知识画布：把资料、想法和关系，整理成一张可以无限展开的图。**
+**把资料、想法和关系，整理成一张可以无限展开、也能随时让 AI 帮你搭建和修改的知识画布。**
 
 ![version](https://img.shields.io/badge/version-1.0.0-2f6feb)
 ![license](https://img.shields.io/badge/license-MIT-2ea44f)
-![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-6e7781)
-![AI](https://img.shields.io/badge/AI-experimental-d97706)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Docker-6e7781)
+![AI](https://img.shields.io/badge/AI-Agent%20%2B%20RAG-d97706)
 
-[下载 Windows 便携版](https://github.com/otmyyds/canvas_-ai/releases) ·
-[源码启动](#快速开始) ·
-在线体验（筹备中）
+[在线体验](https://doccanvas.tech) ·
+[下载发布包](https://github.com/otmyyds/canvas_-ai/releases) ·
+[快速开始](#快速开始) ·
+[配置说明](#配置说明)
 
-仓库：[Gitee](https://gitee.com/buxiangzuoti/canvas_-ai) · [GitHub](https://github.com/otmyyds/canvas_-ai)
+官方仓库：[Gitee](https://gitee.com/buxiangzuoti/canvas_-ai) · [GitHub](https://github.com/otmyyds/canvas_-ai)  
+在线站点：<https://doccanvas.tech>（个人部署站点，部署完成后开放访问）
 
 ![Doc Canvas 逻辑图画布](./assets/readme/01-canvas.png)
-<sub>完整 AI 版界面：逻辑图、节点连线、属性面板与 AI 助手。</sub>
+<sub>Doc Canvas 画布界面：逻辑图布局、节点连线、属性面板与 AI 助手。</sub>
 
-Doc Canvas 是一个面向个人使用的无限画布应用：用节点和连线组织知识，支持思维导图、逻辑图、流程图、手绘图形、图片和画布封面，支持本地保存与导出。
+Doc Canvas 是一个开源的个人知识画布工具，基于 **Next.js + tldraw + Spring Boot** 构建。你可以手动用节点和连线梳理思维导图、逻辑图和流程图，也可以直接告诉 AI 想要什么，让它帮你生成大纲、拆解分支、整理结构、总结资料并绘制到画布上。
 
-- 适合：个人知识整理、学习笔记、方案梳理、逻辑图与思维导图。
-- 不适合：团队实时协作、正式项目管理、需要稳定 AI 产出的场景。
-- AI 功能仍处于实验阶段，适合体验和辅助整理，不建议用于关键生产决策。
+支持两种使用形态：
 
-## 三种使用形态
+- **轻量便携版（Lite）**：解压即用，本地 SQLite 存储，不需要安装 Java、Node 或数据库，专注纯粹的画图与本地项目管理。
+- **完整 AI 版**：基于 PostgreSQL + Redis + 对象存储，解锁 AI 助手、资料检索（RAG）和只读分享能力，支持 Docker 一键部署或源码运行。
 
-| | 在线体验版（筹备中） | 本地轻量版 | 完整 AI 版 |
-|---|---|---|---|
-| 运行方式 | 浏览器，有限额 | 解压即用 | 源码 + Docker |
-| 数据位置 | 服务端 | 本地 SQLite + 文件 | PostgreSQL + RustFS |
-| AI | 不提供 | 不提供 | 实验性支持 |
-| 图片上传 | 不提供 | 支持 | 支持 |
-| 画布封面 | 支持 | 支持 | 支持 |
-| 只读分享 | 不提供 | 不提供 | 支持 |
-| 账号 | 访客身份 | 本地管理员 | 注册 / 登录 |
-| 适合 | 快速看界面 | 日常个人使用 | 开发 / 完整体验 |
+## 功能亮点
 
-在线体验版只开放基础画布，AI、资料上传、RAG 和分享只在源码完整 AI 版提供。演示站目前尚未公开，README 暂不提供链接。
+### 1. 灵活的画布与布局
 
-Windows 提供便携包；Linux 可用构建脚本自行打包，暂不提供预编译包。
+- **多种组织形式**：支持逻辑图（一级分支左右分列，适合大图）、树形图（径向辐射，支持记忆手动调整过的位置与尺寸）、流程图（自动按层级分层排布），以及自由文本、手绘图形、箭头和图片。
+- **顺手的节点宽度**：打字时宽度随文字自然贴合增长（默认上限 300px），短文字不留多余空白；鼠标悬停在节点左右边缘即可拖动改宽，手动设定的宽度不设上限，并优先于自动尺寸。
+- **结构化管理**：支持节点折叠/展开、同级排序、一键「整理」把手绘图形和箭头纳入结构重排，以及画布封面自定义、多窗口版本冲突保护。
 
-## 能做什么
+### 2. 为大图设计的浏览体验
 
-### 画布与布局
+- **万级节点按需加载**：画布元素按当前视野范围动态加载与卸载，结构修改通过增量补丁同步，大画布平移与编辑依然轻快。
+- **全图鸟瞰导航**：左下角内置鸟瞰小地图，绘制全图节点与当前视野框（默认收起，需要时点开），支持拖框平移与点击跳转。
+- **缩放与快速定位**：小地图下方配有缩放滑杆和实时比例，顶部「中心」按钮一键回到根节点视野；顶部工具栏收拢为简洁入口，也可一键隐藏。
 
-- 无限画布，节点、连线、图形、手绘和箭头；滚轮或中键平移。
-- 树形图 / 逻辑图可切换；流程图按层级自动排布。
-- 节点折叠 / 展开、同级排序；手绘图形和箭头可通过「整理」纳入结构后重排。
-- 图片上传、画布封面、PNG / Markdown 导出。
+### 3. 完整的导入与导出
 
-### AI（仅完整 AI 版，实验性）
+- **视觉与大纲导出**：支持导出 **PNG**（高清光栅化、支持透明底）、**SVG**（矢量图）和 **Markdown**（标题大纲）。
+- **项目文件导出/导入（`.doccanvas.json`）**：完整保存节点、连线、自由元素、图片、布局与相机位置。导入时可选择**新建为一张画布**或**确认后覆盖当前画布**；文件内使用脱敏序号标识而非数据库真实 ID，导入时自动分配新 ID，原画布删除后也能正常导入。
+- 以上导入导出能力在**轻量版与完整版中均可用**。
 
-- 资料总结、生成思维导图 / 流程图、学习计划、产品需求等结构化内容。
-- 编辑选中元素、整理画布、AI 生图、联网搜索。
-- 多步骤计划、实时进度、中断与回退。
-- 资料上传后分块、向量化并存入 pgvector，AI 任务可按需检索。
+### 4. AI 智能助手（完整版）
+
+- **懂上下文的对话式助手**：每次请求先经过同步预检，AI 会先判断你是想闲聊咨询，还是要在画布上执行任务；需要先了解画布现状时，会先调用只读工具查看节点与资料再决定怎么做。
+- **多步骤计划与进度可见**：复杂需求会被拆解为有序执行步骤（如先生成思维导图、再补充细节或生图），在对话流中以任务卡实时展示每一步进度、**完整的工作过程记录**和最终结果摘要，工作记录完成后也会保留，刷新或切换画布不丢失。
+- **大主题分支并行生成**：面对大型主题，AI 可自动拆解为多个分支并行展开，配合语义审查自动修正结构问题，显著提升大图生成速度与质量。
+- **失败自动回退，安全可控**：AI 修改画布前会保存检查点；任务失败或你主动点击中断时，画布自动恢复到任务开始前的状态。AI 运行期间画布自动锁定编辑，避免误操作冲突。
+- **多轮记忆与指代理解**：后端按画布维护会话历史与滚动摘要，下一轮可以直接说“给第二个分支再补充两点”继续修改。
+- **资料检索（RAG）与外部能力**：上传 PDF、Word、Excel、PPT、Markdown 等资料文件后自动解析分块与向量化，AI 生成内容时按需引用资料原文；支持联网搜索（SerpAPI）和百炼文生图。
+- **安全边界清晰**：模型只通过受控工具读写，不直接接触数据库；后端对生成动作统一校验并事务落库，配有用户与全站每日 token 配额保护。
 
 <img src="./assets/readme/03-ai-task.png" width="300" alt="AI 任务步骤与进度">
-<sub>完整 AI 版的多步骤任务状态与结果摘要。</sub>
+<sub>AI 助手的多步骤任务卡：实时进度、过程工作记录与结果摘要。</sub>
 
-### 数据与导出
+### 5. 工作台与分享
 
-- 轻量版使用本地 SQLite 和本地文件存储，不依赖数据库服务；完整版使用 PostgreSQL + pgvector、Redis 和 RustFS。
-- 自动保存画布内容；支持备份、恢复和 PostgreSQL → SQLite 迁移。
-- 完整版支持带默认有效期的只读分享链接，可随时手动撤销；暂不支持导入。
+- 工作台支持画布搜索、按最近更新排序、封面展示与自定义封面。
+- 支持账号密码登录、个人资料与密码管理；公开注册默认关闭，可按需开启。
+- 完整版支持生成**带有效期（默认 7 天）的只读分享链接**，可随时撤销，方便把成果发给别人查看。
 
 ![工作台与画布封面](./assets/readme/02-workspace.png)
-<sub>完整 AI 版工作台：画布封面、搜索和最近更新。轻量版保留同一套画布与封面。</sub>
+<sub>工作台：画布封面、搜索与最近更新。轻量版保留同一套画布体验。</sub>
+
+## 版本与下载
+
+发布包放在 [GitHub Releases](https://github.com/otmyyds/canvas_-ai/releases) / [Gitee Releases](https://gitee.com/buxiangzuoti/canvas_-ai/releases)：
+
+| 版本 | 发布文件 | 运行方式 | 数据存储 | 说明 |
+|---|---|---|---|---|
+| Windows 轻量版 | `DocCanvas-Lite-Windows.zip` | 解压即用，内置 JRE + Node | 本地 SQLite + 本地文件 | 无 AI；支持画布图片上传与完整导入导出 |
+| Linux 轻量版 | `DocCanvas-Lite-Linux.tar.gz` | 解压即用，内置 JRE + Node | 本地 SQLite + 本地文件 | 同上 |
+| Linux Docker 完整版 | `DocCanvas-Docker-Linux.tar.gz` | Docker Compose 一键启动 | PostgreSQL + Redis + RustFS | 完整 AI 与分享能力 |
+| 源码 | 仓库源码 | JDK 21 + Maven + Node.js 20+ | PostgreSQL + Redis + RustFS | 完整 AI 能力，适合二次开发 |
 
 ## 快速开始
 
-### Windows 便携版（普通用户推荐）
+### Windows 轻量版
 
-1. 从 [GitHub Releases](https://github.com/otmyyds/canvas_-ai/releases) 下载 `DocCanvas-Lite-Windows.zip`。
-2. 解压到一个可写目录，例如 `D:\DocCanvas-Lite`，不要放在 `C:\Program Files` 下。
-3. 双击 `start.bat`，浏览器会自动打开 `http://127.0.0.1:3000`。
-4. 首次进入时创建本地管理员，默认值已预填，可以直接修改。
-5. 日常使用 `stop.bat` 停止，`backup.bat` 备份，`restore.bat` 恢复。
+1. 下载 `DocCanvas-Lite-Windows.zip`，解压到一个可写目录（例如 `D:\DocCanvas-Lite`，不要放在 `C:\Program Files` 下）。
+2. 双击 `start.bat`。首次启动初始化数据库约需 15–30 秒，启动窗口会显示进度，请勿关闭。
+3. 浏览器自动打开 `http://127.0.0.1:6001`，按提示创建本地管理员即可使用。
+4. 日常脚本：`stop.bat` 停止、`backup.bat` 备份、`restore.bat` 恢复。
 
-不需要安装 Java、Node、PostgreSQL 或 Docker。Windows 首次运行可能提示“未知发布者”，确认来源后选择“仍要运行”。
-
-如果 3000 端口被占用，可以在解压目录执行：
+如果 6001 端口被占用，可以指定端口启动：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 -FrontendPort 13000
 ```
 
-然后访问 `http://127.0.0.1:13000`。数据、图片、封面、备份和日志都在程序目录下的 `data` 中。
+数据和图片、备份都放在程序目录的 `data/` 中；修改同目录的 `config.env` 可覆盖默认配置（删掉行首 `##` 后修改值，重启生效）。
 
-### 源码完整 AI 版（开发者）
-
-前置条件：JDK 21、Maven、Node.js 20+、Docker Desktop 或 Docker Engine。
-
-1. 复制环境变量：
-
-```powershell
-Copy-Item .env.example .env
-```
-
-2. 在 `.env` 中填写 64 位十六进制的 `JWT_SECRET`。Windows 可以在 Git Bash 中执行：
+### Linux 轻量版
 
 ```bash
-openssl rand -hex 32
+tar -xzf DocCanvas-Lite-Linux.tar.gz
+cd DocCanvas-Lite-Linux
+./start.sh
 ```
 
-3. 需要 AI 时填写模型密钥；配置方式见下方[配置说明](#配置说明)。
+浏览器访问 `http://127.0.0.1:6001`，首次进入创建本地管理员（预填 `admin@doccanvas.com` / `DocCanvas123`，可修改后再创建）。日常命令：`./stop.sh` 停止、`./backup.sh` 备份、`./restore.sh` 恢复。
 
-4. Windows 一键启动：
+### Linux Docker 完整 AI 版
+
+前置条件：Linux x86_64，已安装 Docker 与 `docker compose`。
+
+1. 解压发布包并进入目录：
+
+```bash
+tar -xzf DocCanvas-Docker-Linux.tar.gz
+cd DocCanvas-Docker-Linux
+```
+
+2. 按需编辑 `config.env`（`##` 为注释，取消注释即可覆盖默认值）：
+   - 使用 AI 需填写 `BAILIAN_API_TOKEN` 或 `GPT_API_KEY` 等密钥；不配密钥也能使用基础画布。
+   - `JWT_SECRET` 留空时 `start.sh` 会自动生成并持久化。
+3. 执行 `./start.sh` 启动（首次会拉取镜像并构建，耗时几分钟），浏览器访问 `http://127.0.0.1:6001/app`。
+4. 开发默认账号：`admin@doccanvas.com` / `DocCanvas123`，登录后请尽快修改密码。
+5. 日常命令：`./stop.sh` 停止、`./logs.sh` 查看日志。数据保存在 Docker 卷中，升级前请勿执行 `docker compose down -v`。
+
+### 源码运行（开发者）
+
+前置条件：JDK 21、Maven、Node.js 20+、Docker。
+
+```bash
+# 1. 复制环境变量模板，并填写 64 位十六进制 JWT_SECRET（可用 openssl rand -hex 32 生成）及模型密钥
+cp .env.example .env
+
+# 2. 一键启动（自动启动依赖容器、后端和前端；Windows 使用 .\run-all.ps1）
+bash run-all.sh
+```
+
+Windows 下也可以分开单独启动（会自动加载 `.env` 与系统环境变量中的密钥）：
 
 ```powershell
-.\run-all.ps1
+.\run-backend.ps1    # 启动后端，默认 dev profile，端口 6002
+.\run-frontend.ps1   # 启动前端，端口 6001
 ```
 
-脚本会启动 PostgreSQL、Redis、RustFS，并分别打开后端和前端窗口。
-
-Linux / macOS 手动启动：
+手动启动方式：
 
 ```bash
 docker compose -f infra/docker-compose.yml up -d
-
-# 后端：另开一个终端，先导出 .env
-set -a; source .env; set +a
 mvn -f backend/pom.xml -Dspring-boot.run.profiles=dev spring-boot:run
-
-# 前端：再开一个终端
 npm --prefix frontend install
-npm --prefix frontend run dev
+npm --prefix frontend run dev -- -p 6001
 ```
 
 访问地址：
+- 前端：<http://localhost:6001/app>
+- 后端健康检查：<http://localhost:6002/actuator/health>
+- RustFS 控制台：<http://localhost:9001>
 
-- 前端：http://localhost:3000/app
-- 后端健康检查：http://localhost:8080/actuator/health
-- RustFS 控制台：http://localhost:9001
+`dev` profile 会自动初始化本地演示账号 `admin@doccanvas.com` / `DocCanvas123`（仅 `dev` 环境创建），部署到公网请务必修改。
 
 ![完整 AI 版登录页](./assets/readme/05-login.png)
-<sub>完整 AI 版登录页。`dev` profile 的开发默认账号为 `admin@doccanvas.com / DocCanvas123`，仅用于本地开发，公网部署前必须修改或删除。</sub>
 
 ## 配置说明
 
-完整变量见 [.env.example](.env.example)，后端默认值见 [application.yml](backend/src/main/resources/application.yml)。
+所有环境变量与默认值说明见 [.env.example](.env.example) 和 [application.yml](backend/src/main/resources/application.yml)。发布包中的 `config.env` 规则一致：行首带 `##` 表示使用默认值，删除 `##` 修改等号后的值即可覆盖，修改后重启生效。
 
-| 变量 | 用途 |
-|---|---|
-| `JWT_SECRET` | 必填，64 位十六进制字符串 |
-| `BAILIAN_API_TOKEN` | 百炼 DashScope；对话、embedding、文生图 |
-| `GPT_API_KEY` / `GPT_BASE_URL` | OpenAI 兼容网关；用于对话 |
-| `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` | 向量化接口和模型 |
-| `SERPAPI_API_KEY` | 可选，联网搜索 |
-| `NEXT_PUBLIC_API_BASE` | 前端访问后端的地址，默认 `http://localhost:8080` |
-| `FRONTEND_ORIGIN` | 后端 CORS 允许的前端地址，默认 `http://localhost:3000` |
-| `REGISTRATION_ENABLED` | 是否开放注册，默认 `false`（关闭） |
-| `SHARE_TTL_DAYS` | 分享链接默认有效期（天），默认 `7` |
-| `AI_RAG_MIN_SIMILARITY` | RAG 向量检索相似度下限（0~1），默认 `0.2` |
-| `SERVER_ADDRESS` | 后端监听地址；轻量版默认 `127.0.0.1`，仅本机访问 |
+### 常用配置
 
-AI 有两条接入路径：
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `JWT_SECRET` | 无（Docker/轻量版自动生成） | JWT 签名密钥，64 位十六进制字符串 |
+| `BAILIAN_API_TOKEN` | 空 | 百炼 DashScope 密钥，填写后对话、向量化、文生图均可使用 |
+| `GPT_API_KEY` / `GPT_BASE_URL` | 空 | OpenAI 兼容接口密钥与地址；文生图仍需百炼接口 |
+| `AI_MODEL_PLANNER` | `qwen-plus` | 对话与计划使用的模型名（另有预检、分支等细分配环境变量可覆盖） |
+| `EMBEDDING_MODEL` / `EMBEDDING_DIMENSIONS` | `text-embedding-v3` / `1024` | 向量化模型与维度；改维度需同步数据库向量列并在资料面板重建索引 |
+| `SERPAPI_API_KEY` | 空 | 可选，启用联网搜索 |
+| `FRONTEND_PORT` / `SERVER_PORT` | `6001` / `6002` | 前端 / 后端监听端口 |
+| `REGISTRATION_ENABLED` | `false` | 是否开放公开注册 |
+| `SHARE_TTL_DAYS` | `7` | 只读分享链接默认有效天数 |
+| `AI_LAYOUT_RADIAL_MAX_NODES` | `40` | 树形图（径向布局）允许的最大节点数，超出后建议使用逻辑图 |
+| `AI_CHECKPOINT_MAX_BOARD_NODES` | `5000` | 允许执行 AI 计划的画布规模上限（节点数与连线数之和） |
+| `PROJECT_JSON_MAX_IMAGES` / `PROJECT_JSON_MAX_BYTES` | `10` / `83886080` | 项目 JSON 允许内嵌的图片数量上限与文件最大字节数（默认 80MB） |
 
-- 百炼：填写 `BAILIAN_API_TOKEN`，对话、embedding 和文生图都可用。
-- OpenAI 兼容网关：填写 `GPT_API_KEY`、`GPT_BASE_URL`、`AI_MODEL_PLANNER`，以及 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`。文生图仍固定走百炼，只有 GPT key 时不能生图。
+不配置任何模型密钥时画布功能仍可正常使用；设置 `AI_ENABLED=false` 可以完全隐藏 AI 入口。
 
-不配置模型密钥时画布仍可使用；也可以设置 `AI_ENABLED=false` 隐藏 AI 入口。默认模型名以 `application.yml` 为准，示例变量见 `.env.example`。
-
-修改 `EMBEDDING_DIMENSIONS` 或 embedding 模型后，需要同步调整 `document_chunks.embedding` 的向量维度与 HNSW 索引，并在画布资料面板对已有资料执行「重建索引」，否则检索不可用。
-
-| profile | 数据库 | 文件存储 | AI | 用途 |
-|---|---|---|---|---|
-| `lite` | SQLite | 本地 `data/storage` | 关闭 | 本地便携版 |
-| 默认 / `dev` | PostgreSQL | RustFS / S3 | 开启 | 开发、完整 AI 版 |
-
-轻量版数据在程序目录下的 `data/`，包含 SQLite、`jwt.secret`、`storage/`、`backups/`、`logs/` 和 `run/`。上传限制：轻量版单文件 5MB、单次请求 6MB；完整版单文件 20MB、单次请求 25MB；图片文件另有 5MB 校验，画布封面最大 1MB。
-
-## 工程说明
-
-```text
-浏览器（Next.js + tldraw）
-        │ REST / STOMP
-Spring Boot
-        ├─ PostgreSQL + pgvector / SQLite
-        ├─ Redis Stream（AI 任务）
-        ├─ RustFS / 本地文件
-        └─ Spring AI → DashScope / OpenAI 兼容接口
-```
-
-三个关键取舍：
-
-- AI 只产出 `BoardAction`，由后端校验、解析临时 id 后统一落库，模型不直接写数据库。
-- 布局按连通分量重排；新节点、标题修改和删除只影响所属结构。
-- 轻量版是同一个代码库的 `lite` profile，不是单独 fork。
+## 技术栈与架构
 
 | 层 | 技术 |
 |---|---|
-| 前端 | Next.js 15 · React 19 · TypeScript · tldraw 3 · Tailwind CSS · STOMP |
-| 后端 | Java 21 · Spring Boot 3.5 · Spring Security · Spring Data JPA · Spring AI 1.0 |
-| 数据 | PostgreSQL + pgvector、SQLite、Flyway |
-| 缓存 / 异步 | Redis、Redisson |
-| 存储 | RustFS（S3 兼容）或本地文件系统 |
-| AI | 百炼 DashScope、OpenAI 兼容接口、SerpAPI |
-| 打包 | 内置 JRE（jlink）+ Next standalone + Node 运行时 |
+| 前端 | Next.js 15 · React 19 · TypeScript · tldraw 3 · Tailwind CSS · Zustand · STOMP (WebSocket) |
+| 后端 | Java 21 · Spring Boot 3.5 · Spring Security · Spring Data JPA · Spring AI 1.0 · Flyway |
+| 数据与存储 | PostgreSQL + pgvector / SQLite (WAL) · Flyway 迁移 · Redis Stream · RustFS / 本地文件 |
+| AI 生态 | 百炼 DashScope（对话 / Embedding / 文生图）· OpenAI 兼容接口 · SerpAPI |
 
-主要目录：`backend/`（Spring Boot）、`frontend/`（Next.js）、`infra/`（Docker Compose）、`scripts/`（构建、启动、备份和迁移）。
+```text
+浏览器（Next.js + tldraw）
+    │  REST（视口加载 / 增量同步） + WebSocket（任务进度）
+Spring Boot
+    ├─ PostgreSQL + pgvector / SQLite（结构化数据、向量索引、任务与工作日志）
+    ├─ Redis Stream（AI 任务队列、资料异步向量化队列）
+    ├─ RustFS / 本地文件（图片、封面、资料原件）
+    └─ AI Agent 体系（预检路由 → 多步计划 → 分支并行 → 语义审查 → 统一校验落库）
+```
 
-## 已知限制
+设计上有几个坚持的原则：模型不直接写数据库，所有画布变更都经过后端解析、校验和事务处理；AI 任务有检查点回退和并发互斥保护；轻量版与完整版共用同一套代码库，通过 Spring Profile 裁剪能力。
 
-- AI 仍处于实验阶段；单次任务最多新增 80 个节点，画布超过 5000 个节点/连线或检查点超过 32MB 时拒绝执行。
-- AI 计划执行期间画布只读，避免用户修改被检查点回退覆盖。
-- 只读分享带默认有效期（`SHARE_TTL_DAYS`，默认 7 天），支持手动撤销；暂不支持导入。
-- 轻量版不提供 AI、RAG、分享和注册；径向树形图超过 40 个节点时禁用，改用逻辑图。
-- 完整 AI 版需要 PostgreSQL + pgvector，不支持 SQLite；当前按单实例自托管部署设计，没有多人实时协作和多实例高可用。
-- PostgreSQL → SQLite 迁移包含用户、画布（含 revision）、节点（含 manual_size）、连线、自由元素与绑定；不迁移图片文件和封面，图片元素引用的 `asset_id` 在目标库置空。
-- 在线体验版只开放基础画布，有额度和数据保留限制，目前尚未公开。
+主要目录：
 
-## 路线图
+- `backend/`：Spring Boot 后端（接口、领域模型、布局引擎、AI Agent、异步队列、Flyway 迁移）
+- `frontend/`：Next.js 前端（画布编辑器、AI 对话与任务面板、导入导出、工作台与分享页）
+- `infra/`：开发环境 Docker Compose 配置
+- `scripts/`：Windows/Linux 轻量版与 Docker 发布包构建脚本
+- `dist/`：本地打包输出目录（不纳入 Git）
 
-后续方向：提升 AI 计划的生成质量和稳定性，完善项目导入导出格式与分享体验，优化超大画布下的布局和操作性能。
+## 使用注意与限制
+
+- **AI 大图上限**：为保护回滚性能，AI 计划默认只接收「节点数 + 连线数」不超过 5000 的画布，单次生成动作默认最多新增 80 个节点（均可通过环境变量调大）。手动编辑画布不受 AI 检查点上限约束。
+- **AI 执行期间画布保护**：AI 计划执行或回滚期间，画布暂时不可编辑（浏览不受影响），任务结束自动恢复。
+- **协作定位**：面向个人自托管与单实例部署，暂不支持多人实时协同编辑。
+- **导入格式**：项目导入支持 `.doccanvas.json` 格式，暂不支持直接导入 `.xmind` 等第三方格式。
+- **公网安全**：公网部署请务必修改默认管理员密码与 `JWT_SECRET`，并谨慎开启 `REGISTRATION_ENABLED`。浏览器会拦截部分系统保留端口（如 6000），请使用默认的 6001/6002 或其它安全端口。
 
 ## 开发与测试
 
 ```bash
-# 后端测试；部分用例使用 Testcontainers，需要 Docker
+# 后端测试（部分用例使用 Testcontainers，需要 Docker）
 mvn -f backend/pom.xml test
 
 # 前端检查
@@ -227,35 +233,45 @@ npm --prefix frontend run lint
 npm --prefix frontend run build
 ```
 
-构建便携版：
+仓库还内置了 10k 节点造数与性能基准脚本，方便测试大画布表现：
+
+```bash
+npm --prefix frontend run bench:seed
+npm --prefix frontend run bench:10k
+```
+
+构建发布包：
 
 ```powershell
-# Windows
+# Windows 轻量版 -> dist/DocCanvas-Lite-Windows.zip
 .\scripts\build-lite-windows.ps1
 ```
 
 ```bash
-# Linux
+# Linux 轻量版 -> dist/DocCanvas-Lite-Linux.tar.gz
 bash scripts/build-lite-linux.sh
+
+# Linux Docker 完整 AI 版 -> dist/DocCanvas-Docker-Linux.tar.gz
+bash scripts/build-docker-linux.sh
 ```
 
 <details>
-<summary>备份、恢复与 PostgreSQL 迁移</summary>
+<summary>轻量版备份、恢复与 PostgreSQL 迁移</summary>
 
-`backup.bat` / `./backup.sh` 会备份 SQLite 数据库和 `storage/`，不会包含 `jwt.secret`、日志和 `run/`。执行前先停止程序。
+轻量版提供本地数据管理脚本：
 
-`restore.bat` / `./restore.sh` 会覆盖数据库和存储，并在恢复前生成一份 `pre-restore` 备份。
-
-`migrate-pg-to-sqlite.bat` / `./migrate-pg-to-sqlite.sh` 是一次性迁移工具。目标 SQLite 已有数据时需要 `-Force` / `--force`；迁移在提交前按表校验行数，失败会整体回滚并保留源数据；迁移不包含图片、封面、AI 和 RAG 数据。
+- `backup.bat` / `./backup.sh`：备份 SQLite 数据库和 `storage/`（不含 `jwt.secret`、日志和运行进程文件），执行前请先停止程序。
+- `restore.bat` / `./restore.sh`：覆盖数据库和存储，恢复前会自动生成一份 `pre-restore` 备份。
+- `migrate-pg-to-sqlite.bat` / `./migrate-pg-to-sqlite.sh`：将完整版 PostgreSQL 数据一次性迁移到轻量版 SQLite。目标库已有数据时需加 `-Force` / `--force`；按表校验行数，失败整体回滚；不迁移图片、封面和 AI/RAG 数据。跨设备搬移单张画布也可以直接用画布内的「项目 JSON 导出/导入」。
 
 </details>
 
 ## 反馈
 
-欢迎通过 [GitHub Issues](https://github.com/otmyyds/canvas_-ai/issues) 或 [Gitee Issues](https://gitee.com/buxiangzuoti/canvas_-ai/issues) 反馈问题，也欢迎提交 PR。提交前请先跑一遍上面的测试命令。
+欢迎通过 [GitHub Issues](https://github.com/otmyyds/canvas_-ai/issues) 或 [Gitee Issues](https://gitee.com/buxiangzuoti/canvas_-ai/issues) 反馈问题、提出建议，也欢迎提交 PR。提交代码前请先跑一遍上面的测试命令。
 
 ## License
 
 MIT License，见 [LICENSE](LICENSE)。
 
-感谢 tldraw、Spring AI、Next.js 等开源项目。
+感谢 [tldraw](https://github.com/tldraw/tldraw)、Spring AI、Next.js 等开源项目。本项目基于 tldraw 构建，使用时请遵守其许可证要求并保留画布上的 tldraw 标识。

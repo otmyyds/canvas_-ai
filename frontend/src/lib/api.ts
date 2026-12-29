@@ -39,9 +39,9 @@ export function isApiConflict(error: unknown): boolean {
 }
 
 /**
- * 后端 API 基地址（来自 .env 的 NEXT_PUBLIC_API_BASE，默认 localhost:8080）。
+ * 后端 API 基地址（来自 .env 的 NEXT_PUBLIC_API_BASE，默认 localhost:6002）。
  */
-export const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8080";
+export const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:6002";
 
 // HTTP 头只能是 ISO-8859-1，中文名用 encodeURIComponent 后再传
 /**

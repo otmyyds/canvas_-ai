@@ -1,7 +1,7 @@
 # 本地轻量版：SQLite + 本地文件存储，关闭 AI、Redis、RustFS。
 # 启动时使用 --spring.profiles.active=lite。
 server:
-  port: 8080
+  port: ${SERVER_PORT:6002}
   # 轻量版本地使用：默认只监听回环地址，避免局域网其他机器访问或抢注管理员
   address: ${SERVER_ADDRESS:127.0.0.1}
 
@@ -55,17 +55,17 @@ app:
     type: local
   cors:
     allowed-origins:
-      - http://localhost:3000
-      - http://127.0.0.1:3000
-      - http://localhost:8080
-      - http://127.0.0.1:8080
+      - http://localhost:6001
+      - http://127.0.0.1:6001
+      - http://localhost:6002
+      - http://127.0.0.1:6002
     allowed-origin-patterns:
       - http://localhost:*
       - http://127.0.0.1:*
   ai:
     # 布局仍然需要这个上限；轻量版不启用其他 AI 配置
     layout:
-      radial-max-nodes: 40
+      radial-max-nodes: ${AI_LAYOUT_RADIAL_MAX_NODES:40}
   features:
     ai-enabled: false
     source-upload-enabled: false

@@ -1,0 +1,46 @@
+# 完整 AI 版源码的 Docker 启动覆盖文件：需与 infra/docker-compose.yml 一起使用
+# 用法：docker compose --env-file .env -f infra/docker-compose.yml -f infra/docker-compose.app.yml up -d --build
+services:
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: doc-canvas-backend
+    env_file:
+      - ../.env
+    environment:
+      SERVER_PORT: "6002"
+      SPRING_PROFILES_ACTIVE: dev
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      RUSTFS_ENDPOINT: http://rustfs:9000
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:6001}
+    ports:
+      - "6002:6002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE: ${NEXT_PUBLIC_API_BASE:-http://localhost:6002}
+    container_name: doc-canvas-frontend
+    environment:
+      NODE_ENV: production
+      PORT: "6001"
+      HOSTNAME: "0.0.0.0"
+    ports:
+      - "6001:6001"
+    depends_on:
+      - backend
+    restart: unless-stopped

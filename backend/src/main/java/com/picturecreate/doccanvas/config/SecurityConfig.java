@@ -80,7 +80,7 @@ public class SecurityConfig {
     CorsConfigurationSource corsConfigurationSource(AppProperties properties) {
         CorsConfiguration config = new CorsConfiguration();
         List<String> origins = properties.cors() == null || properties.cors().allowedOrigins() == null
-                ? List.of("http://localhost:3000")
+                ? List.of("http://localhost:6001")
                 : properties.cors().allowedOrigins();
         List<String> originPatterns = properties.cors() == null || properties.cors().allowedOriginPatterns() == null
                 ? List.of("http://localhost:*", "http://127.0.0.1:*")

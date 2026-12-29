@@ -1,0 +1,46 @@
+Doc Canvas 完整 AI 版（Linux Docker）
+
+一、适用环境
+Linux x86_64，已安装 Docker（需要 docker compose 子命令）。
+不需要安装 Java、Node、PostgreSQL、Redis 或 RustFS。
+
+二、首次使用
+1. 解压：
+   tar -xzf DocCanvas-Docker-Linux.tar.gz
+2. 进入目录：
+   cd DocCanvas-Docker-Linux
+3. 按需编辑 config.env：
+   - 以 ## 开头的行是注释；需要修改时删掉行首 ## 并保留“变量=值”格式。
+   - 保持注释或删除的项使用默认值。
+   - 不配置模型密钥也能使用基础画布；使用 AI 需要填写 BAILIAN_API_TOKEN 或 GPT_API_KEY 等配置。
+   - JWT_SECRET 留空时，start.sh 会自动生成并持久化到 .jwt.secret。
+   - Docker 版前端端口固定 6001、后端端口固定 6002，修改端口需要重新构建前端镜像。
+4. 启动：
+   ./start.sh
+   首次启动需要拉取基础镜像并构建镜像，可能需要几分钟，请耐心等待并保持终端开启。
+5. 浏览器访问 http://127.0.0.1:6001/app
+6. 默认开发账号：admin@doccanvas.com
+   默认密码：DocCanvas123
+   首次登录后请尽快修改密码。
+
+三、日常使用
+- 启动：./start.sh
+- 停止：./stop.sh（数据保存在 Docker 数据卷中）
+- 日志：./logs.sh
+- 数据保存在 Docker 命名卷 postgres_data、redis_data、rustfs_data 中。
+- 清理数据前请先备份；docker compose down -v 会删除数据卷，请谨慎执行。
+
+四、功能范围
+- 基础画布、节点、连线、布局、折叠、整理、图片上传、画布封面；
+- AI 对话、生成思维导图/流程图、资料检索、AI 生图、联网搜索；
+- 只读分享链接。
+- 端口只绑定本机 127.0.0.1；需要局域网访问时自行修改 docker-compose.yml 并注意访问安全。
+
+五、配置文件
+- config.env 是完整配置模板，以 ## 开头的是注释，写明含义和默认值。
+- 常用项：JWT_SECRET、BAILIAN_API_TOKEN、GPT_API_KEY、AI_LAYOUT_RADIAL_MAX_NODES 等。
+- 修改配置后先运行 ./stop.sh，再运行 ./start.sh。
+- 数据库账号密码如修改，需要同步清理已有数据卷后才会重新初始化。
+
+项目主页和更新下载：
+https://gitee.com/buxiangzuoti/canvas_-ai/releases

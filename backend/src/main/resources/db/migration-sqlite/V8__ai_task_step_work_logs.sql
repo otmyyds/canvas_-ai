@@ -1,2 +1,2 @@
--- 步骤执行过程中的工作日志（JSON 字符串数组，存于本表列内，不额外建关联表）
-ALTER TABLE ai_task_steps ADD COLUMN work_logs TEXT;
+-- 轻量版不启用 AI，数据库中不存在 ai_task_steps 表，因此不需要追加步骤工作日志列。
+-- 保留此版本号以维持 SQLite 迁移序列与已有升级路径一致。

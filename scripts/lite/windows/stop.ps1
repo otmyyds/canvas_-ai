@@ -1,51 +1,49 @@
-﻿$ErrorActionPreference = "Stop"
-$root = $PSScriptRoot
+﻿$ErrorActionPreference = "Continue"
+$root = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $run = Join-Path $root "data\run"
 $backendPidFile = Join-Path $run "backend.pid"
 $frontendPidFile = Join-Path $run "frontend.pid"
+$runtimePrefix = (Join-Path $root "runtime") + "\"
 
-function Stop-FromPidFile([string]$file, [string]$name) {
-    if (-not (Test-Path $file)) {
-        return
-    }
-    $value = Get-Content $file -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($value) {
-        $processId = [int]$value
-        try {
-            Stop-Process -Id $processId -Force -ErrorAction Stop
-        } catch {
-        }
-        Start-Sleep -Milliseconds 300
-        if (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
-            # Stop-Process 偶尔只结束启动器，用 taskkill 连同子进程一起清理
-            & taskkill /PID $processId /T /F | Out-Null
-        }
-        if (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
-            Write-Host "$name 停止失败，请手动结束 PID $processId。"
-        } else {
-            Write-Host "已停止$name。"
-        }
-    }
-    Remove-Item $file -Force -ErrorAction SilentlyContinue
+function Test-OurPid([int]$procId) {
+    if ($procId -le 0) { return $false }
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction SilentlyContinue
+    if ($null -eq $p -or -not $p.ExecutablePath) { return $false }
+    return $p.ExecutablePath.StartsWith($runtimePrefix, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
-Stop-FromPidFile $backendPidFile "后端"
-Stop-FromPidFile $frontendPidFile "前端"
-
-# PID 文件丢失时按命令行兜底，避免残留进程占用端口
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-    Where-Object {
-        $_.CommandLine -and (
-            $_.CommandLine.Contains("doc-canvas.jar") -or
-            $_.CommandLine.Contains("DocCanvas-Lite") -and $_.CommandLine.Contains("server.js")
-        )
-    } |
-    ForEach-Object {
-        try {
-            Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
-            Write-Host "已清理残留进程：$($_.ProcessId)"
-        } catch {
-        }
+function Stop-OurPid([int]$procId) {
+    if (-not (Test-OurPid $procId)) { return }
+    Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+    if (Test-OurPid $procId) {
+        & taskkill /PID $procId /T /F 2>$null | Out-Null
     }
+    for ($n = 0; $n -lt 10 -and (Test-OurPid $procId); $n++) {
+        Start-Sleep -Milliseconds 200
+    }
+}
 
+# 优先按 PID 文件停止（校验属于本包进程，避免 PID 被其他软件复用时误杀）
+foreach ($f in @($backendPidFile, $frontendPidFile)) {
+    if (Test-Path $f) {
+        $val = Get-Content $f -ErrorAction SilentlyContinue | Select-Object -First 1
+        $pidNum = 0
+        if ($val -and [int]::TryParse($val.Trim(), [ref]$pidNum)) {
+            if (Test-OurPid $pidNum) { Stop-OurPid $pidNum }
+        }
+        Remove-Item $f -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 兜底清理 PID 文件丢失后的本包残留：按可执行文件位于本包 runtime 目录识别，绝不误杀其他软件
+$leftovers = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ExecutablePath -and $_.ExecutablePath.StartsWith($runtimePrefix, [System.StringComparison]::OrdinalIgnoreCase)
+})
+foreach ($p in $leftovers) {
+    Stop-OurPid ([int]$p.ProcessId)
+}
+
+Remove-Item (Join-Path $run "frontend.port") -Force -ErrorAction SilentlyContinue
 Write-Host "Doc Canvas 已停止。"
+exit 0

@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $frontend = Join-Path $root "frontend"
@@ -26,4 +26,8 @@ if (Test-Path $envFile) {
 if (-not (Test-Path "node_modules")) {
     npm install
 }
-npm run dev
+$frontendPort = "6001"
+if ($env:FRONTEND_PORT) {
+    $frontendPort = $env:FRONTEND_PORT
+}
+npm run dev -- -p $frontendPort

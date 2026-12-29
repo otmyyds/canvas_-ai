@@ -1,4 +1,6 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param([switch]$SkipVerify)
+
+$ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $distRoot = Join-Path $root "dist"
@@ -46,6 +48,7 @@ if (-not (Test-Path (Join-Path $root "frontend\node_modules"))) {
         throw "前端依赖安装失败"
     }
 }
+$env:NEXT_PUBLIC_API_BASE = "http://localhost:6002"
 & npm --prefix (Join-Path $root "frontend") run build
 if ($LASTEXITCODE -ne 0) {
     throw "前端构建失败"
@@ -70,6 +73,11 @@ if (Test-Path $public) {
     Copy-Item $public $webDir -Recurse -Force
 }
 
+# 剔除平台相关的 sharp 原生图片库（前端只用普通 <img> 且已关闭图片优化，删除可减小体积并避免跨平台混用报错）
+Get-ChildItem -Path $webDir -Recurse -Force -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match '[\\/]node_modules[\\/](sharp|@img[\\/]sharp-[^\\/]*)$' } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+
 Write-Host "[4/7] 生成 Windows JRE..."
 $jreDir = Join-Path $packageDir "runtime\jre"
 & (Join-Path $javaHome "bin\jlink.exe") `
@@ -92,6 +100,7 @@ if (Test-Path $nodeLicense) {
 
 Write-Host "[6/7] 复制启动脚本和说明..."
 Copy-Item (Join-Path $PSScriptRoot "lite\windows\*") $packageDir -Recurse -Force
+Copy-Item (Join-Path $PSScriptRoot "lite\config.env") (Join-Path $packageDir "config.env") -Force
 Copy-Item (Join-Path $root "LICENSE") (Join-Path $packageDir "LICENSE") -Force
 $version = (& git -C $root rev-parse --short HEAD 2>$null)
 if (-not $version) {
@@ -104,6 +113,17 @@ commit: $version
 build: $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
 "@ | Set-Content (Join-Path $packageDir "version.txt") -Encoding UTF8
 
+Write-Host "[7/7] 打包自检与生成 ZIP..."
+if (-not $SkipVerify) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "verify-lite-windows.ps1") -PackageDir $packageDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "打包自检未通过，已中止压缩发布（如需跳过请显式加 -SkipVerify）"
+    }
+    # 自检在全新包目录内产生了测试用 data 目录，压缩前必须删除，确保用户拿到干净首启包
+    Remove-Item (Join-Path $packageDir "data") -Recurse -Force -ErrorAction Stop
+} else {
+    Write-Host "已按 -SkipVerify 跳过打包自检。"
+}
 Write-Host "[7/7] 生成 ZIP..."
 Compress-Archive -Path (Join-Path $packageDir "*") -DestinationPath $zipPath -Force
 $sizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)

@@ -36,7 +36,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
         String[] origins = properties.cors() == null
-                ? new String[] { "http://localhost:3000" }
+                ? new String[] { "http://localhost:6001" }
                 : properties.cors().allowedOrigins().toArray(String[]::new);
         String[] originPatterns = properties.cors() == null || properties.cors().allowedOriginPatterns() == null
                 ? new String[] { "http://localhost:*", "http://127.0.0.1:*" }

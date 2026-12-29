@@ -1,5 +1,5 @@
 server:
-  port: ${SERVER_PORT:8080}
+  port: ${SERVER_PORT:6002}
   # 优雅停机：停止接收新请求并等待在途请求处理完成
   shutdown: graceful
   compression:
@@ -92,7 +92,7 @@ app:
     type: ${APP_STORAGE_TYPE:s3}
   cors:
     allowed-origins:
-      - ${FRONTEND_ORIGIN:http://localhost:3000}
+      - ${FRONTEND_ORIGIN:http://localhost:6001}
     allowed-origin-patterns:
       - http://localhost:*
       - http://127.0.0.1:*
