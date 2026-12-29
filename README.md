@@ -13,7 +13,7 @@
 [配置说明](#配置说明)
 
 官方仓库：[Gitee](https://gitee.com/buxiangzuoti/canvas_-ai) · [GitHub](https://github.com/otmyyds/canvas_-ai)  
-在线站点：<https://doccanvas.tech>（个人部署站点，部署完成后开放访问）
+在线站点：<https://doccanvas.tech>（免注册在线体验版，画布定期清理，重要内容请导出备份）
 
 ![Doc Canvas 逻辑图画布](./assets/readme/01-canvas.png)
 <sub>Doc Canvas 画布界面：逻辑图布局、节点连线、属性面板与 AI 助手。</sub>
@@ -69,7 +69,7 @@ Doc Canvas 是一个开源的个人知识画布工具，基于 **Next.js + tldra
 
 ## 版本与下载
 
-发布包放在 [GitHub Releases](https://github.com/otmyyds/canvas_-ai/releases) / [Gitee Releases](https://gitee.com/buxiangzuoti/canvas_-ai/releases)：
+发布压缩包统一放在 [GitHub Releases](https://github.com/otmyyds/canvas_-ai/releases)（[Gitee 仓库](https://gitee.com/buxiangzuoti/canvas_-ai)为国内源码镜像，不单独托管发布包）：
 
 | 版本 | 发布文件 | 运行方式 | 数据存储 | 说明 |
 |---|---|---|---|---|
