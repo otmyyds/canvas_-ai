@@ -43,4 +43,4 @@ Linux x86_64，已安装 Docker（需要 docker compose 子命令）。
 - 数据库账号密码如修改，需要同步清理已有数据卷后才会重新初始化。
 
 项目主页和更新下载：
-https://gitee.com/buxiangzuoti/canvas_-ai/releases
+https://github.com/otmyyds/canvas_-ai/releases

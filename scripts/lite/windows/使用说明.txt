@@ -72,4 +72,4 @@ Windows 10/11 64 位。解压即用，不需要安装 Java、Node、PostgreSQL �
 - 修改配置后请先运行 stop.bat，再运行 start.bat。
 
 项目主页和更新下载：
-https://gitee.com/buxiangzuoti/canvas_-ai/releases
+https://github.com/otmyyds/canvas_-ai/releases

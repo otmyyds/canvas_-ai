@@ -66,4 +66,4 @@ Linux x86_64。解压即用，不需要安装 Java、Node、PostgreSQL、curl �
 - 修改配置后请先运行 ./stop.sh，再运行 ./start.sh。
 
 项目主页和更新下载：
-https://gitee.com/buxiangzuoti/canvas_-ai/releases
+https://github.com/otmyyds/canvas_-ai/releases
